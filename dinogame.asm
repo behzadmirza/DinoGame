@@ -187,21 +187,25 @@ scoredone:
     pop ds
     mov [seed], ax
 
-    ;game loop: one frame per pass, the delay at the end sets the speed
+    ;game loop: one frame per pass
+    ;each frame starts right after the screen finishes drawing (retrace),
+    ;then we draw from the bottom up so the screen never shows half a move
 gameloop:
     mov ah, 1                        ; BIOS: is a key waiting? (does not wait)
     int 0x16
     jnz quit                         ; any key quits
 
-    call scrollroad                  ; road moves every frame
+    call waitframe                   ; wait for the retrace, sets the speed
 
-    inc word [cloudtick]             ; clouds move every 'cloudrate' frames
-    mov ax, [cloudtick]
-    cmp ax, [cloudrate]
-    jb noclouds
-    mov word [cloudtick], 0
-    call scrollclouds
-noclouds:
+    call scrollroad                  ; road moves every frame (bottom rows)
+
+    call spawncactus                 ; maybe start a new cactus
+    call movecacti                   ; move, draw, check collisions
+
+    cmp byte [cactnear], 0           ; a cactus touched the dino's area?
+    je nodino
+    call drawdino                    ; then draw the dino again on top
+nodino:
 
     inc word [legtick]               ; legs swap every 'legrate' frames
     mov ax, [legtick]
@@ -212,18 +216,16 @@ noclouds:
     call drawlegs
 nolegs:
 
-    call spawncactus                 ; maybe start a new cactus
-    call movecacti                   ; move, draw, check collisions
-
-    cmp byte [cactnear], 0           ; a cactus touched the dino's area?
-    je nodino
-    call drawdino                    ; then draw the dino again on top
-nodino:
+    inc word [cloudtick]             ; clouds move every 'cloudrate' frames
+    mov ax, [cloudtick]
+    cmp ax, [cloudrate]
+    jb noclouds
+    mov word [cloudtick], 0
+    call scrollclouds
+noclouds:
 
     cmp byte [gameover], 1
     je over
-
-    call delay
     jmp gameloop
 
 over:
@@ -384,6 +386,11 @@ bmpcol:
     jl bmpnext
     cmp ax, 318                      ; off the right edge?
     jg bmpnext
+    cmp byte [bmpdino], 0            ; drawing behind the dino?
+    je bmpnodino
+    call dinohit
+    jc bmpnext                       ; the dino is in front here, leave it
+bmpnodino:
     mov dl, [di]                     ; current character
     mov si, colmap
 bmpfind:
@@ -430,6 +437,53 @@ bmpnext:
     pop di
     pop si
     pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+; carry set if the dino has a pixel in the 2x2 block at AX=x BX=y
+dinohit:
+    push ax
+    push bx
+    push cx
+    push si
+    cmp ax, 30                       ; outside the dino's box?
+    jl dhno
+    cmp ax, 71
+    jg dhno
+    cmp bx, 132
+    jl dhno
+    cmp bx, 171
+    jg dhno
+    sub ax, 30
+    shr ax, 1                        ; ax = dino column
+    sub bx, 132
+    shr bx, 1                        ; bx = dino row
+    mov si, dino
+    cmp bx, 15                       ; rows 15-19 are the legs
+    jb dhrow
+    sub bx, 15
+    mov si, dinorun1
+    cmp byte [legframe], 0
+    je dhrow
+    mov si, dinorun2
+dhrow:
+    mov cx, bx                       ; bx = row*21 = row*16 + row*4 + row
+    shl bx, 4
+    shl cx, 2
+    add bx, cx
+    shr cx, 2
+    add bx, cx
+    add bx, ax                       ; + column
+    cmp byte [si+bx], '.'            ; empty there?
+    je dhno
+    stc
+    jmp dhdone
+dhno:
+    clc
+dhdone:
+    pop si
     pop cx
     pop bx
     pop ax
@@ -669,6 +723,26 @@ mcactive:
     shl cx, 1                        ; cx = width in pixels
     mov ax, [cactx+si]               ; ax = new x
 
+    ;fully on screen and away from the dino: just slide its pixels left
+    cmp ax, 80                       ; near the dino? draw it the slow way
+    jl mcslow
+    mov bp, ax
+    add bp, cx
+    add bp, [roadspeed]              ; old right edge = new x + width + speed
+    cmp bp, 320                      ; still coming in from the right?
+    jg mcslow
+    push ax
+    push dx
+    add ax, [roadspeed]              ; shiftbox wants the old x
+    mov bx, dx                       ; y
+    mov dx, [bmprows]
+    shl dx, 1                        ; height in pixels
+    call shiftbox
+    pop dx
+    pop ax
+    jmp mcnohit                      ; too far from the dino to hit it
+
+mcslow:
     push ax                          ; erase the strip it just left (right side)
     push cx
     push dx
@@ -692,11 +766,15 @@ mcactive:
 mcvisible:
     mov bx, dx                       ; draw it, '.' painted with sky
     mov byte [bmpopaque], 1
+    mov byte [bmpdino], 1            ; and behind the dino, so the dino is never erased
     call drawbmp
     mov byte [bmpopaque], 0
+    mov byte [bmpdino], 0
 
-    cmp ax, 80                       ; close to the dino? redraw dino later
-    jge mcfar
+    mov bp, ax                       ; the erased strip (x + width) only reaches
+    add bp, cx                       ; the dino once the cactus is past it,
+    cmp bp, 71                       ; then the dino gets redrawn
+    jg mcfar
     mov byte [cactnear], 1
 mcfar:
     cmp byte [hitcheck], 0           ; collisions turned off?
@@ -721,6 +799,58 @@ mcnext:
 mcdone:
     ret
 
+; slides a box of the screen left by roadspeed pixels and paints
+; the strip it leaves on the right with sky, used to move a cactus
+; AX=old x BX=y CX=width DX=height
+shiftbox:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+    push bp
+    mov bp, [roadspeed]
+    mov si, bx                       ; keep y
+    mov di, bx
+    shl di, 6                        ; y*64
+    shl bx, 8                        ; y*256
+    add di, bx                       ; y*320
+    add di, ax                       ; + old x
+    sub di, bp                       ; destination = new x
+    mov ax, si
+    add ax, 32                       ; sky colour of the first row
+    mov si, ax
+    push ds
+    mov ax, 0xA000                   ; DS = ES = screen
+    mov ds, ax
+    mov ax, si
+    mov ah, al                       ; ah = sky colour of this row
+sbrow:
+    push di
+    push cx
+    mov si, di
+    add si, bp                       ; source = old x
+    rep movsb                        ; slide this row of the box left
+    mov cx, bp
+    mov al, ah
+    rep stosb                        ; sky on the strip it left behind
+    pop cx
+    pop di
+    add di, 320                      ; next row
+    inc ah                           ; sky colour of the next row
+    dec dx
+    jnz sbrow
+    pop ds
+    pop bp
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
 ; random number in AX, seed = seed*25173 + 13849
 random:
     push dx
@@ -732,18 +862,28 @@ random:
     pop dx
     ret
 
-; delay with two empty loops, bigger delaycount = slower
-delay:
+; waits for the screen's vertical retrace 'framewait' times
+; the VGA status port 3DAh has bit 3 = 1 while the beam goes back to the top
+; the screen does this 70 times a second, so 2 waits = 35 frames a second
+waitframe:
+    push ax
     push cx
-    mov cx, [delaycount]
-dlouter:
-    push cx
-    mov cx, 3000
-dlinner:
-    loop dlinner
+    push dx
+    mov cx, [framewait]
+    mov dx, 0x3DA                    ; VGA status port
+wfnext:
+wfend:
+    in al, dx
+    test al, 8                       ; in retrace right now?
+    jnz wfend                        ; yes, wait for it to end first
+wfstart:
+    in al, dx
+    test al, 8
+    jz wfstart                       ; wait for the next retrace to begin
+    loop wfnext
+    pop dx
     pop cx
-    loop dlouter
-    pop cx
+    pop ax
     ret
 
 seg1:   db 15,4,33,  63,48,20
@@ -944,7 +1084,7 @@ scoretxt: db 0, 0, 8, 7, 3, 0FFh                 ; "00873" (white)
 roadspeed:  dw 4                     ; road and cacti move this many pixels per frame (keep it even)
 cloudrate:  dw 3                     ; clouds move 1 pixel every this many frames
 legrate:    dw 4                     ; legs swap every this many frames
-delaycount: dw 25                    ; frame delay, bigger = slower game
+framewait:  dw 2                     ; screen refreshes per frame (70/2 = 35 frames a second), bigger = slower
 hitcheck:   db 1                     ; 1 = collisions on, 0 = off (for testing)
 
 ;game state
@@ -972,4 +1112,5 @@ cacty:      dw 146, 138              ; top y (172 - rows*2, stands on the ground
 bmpcols:    dw 0
 bmprows:    dw 0
 bmpopaque:  db 0
+bmpdino:    db 0                     ; 1 = skip blocks where the dino has a pixel
 bmpx:       dw 0
