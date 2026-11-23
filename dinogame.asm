@@ -33,6 +33,8 @@ start:
 
     call setpal                      ; same sunset colours as the game
     call setdinopal
+    call makeflip                    ; mirrored dino for looking back
+    call loadhi                      ; high score from the file DINOHI.DAT (DOS file services)
 
     ;intro screen: opening animation builds the scene and the big title,
     ;then the texts are printed and we wait for a key (int 16h)
@@ -45,9 +47,9 @@ start:
     call printstr
     call helpbubble                  ; "HELP ME FIND MY HOME" pops up above the dino
     ; small green text box at the bottom middle, text in the small 3x5 font
-    mov ax, 108
+    mov ax, 100
     mov bx, 178
-    mov cx, 104
+    mov cx, 120
     mov dx, 22
     mov si, 18                       ; palette 18 = box green
     call fillrect
@@ -67,91 +69,25 @@ start:
     call flushkeys                   ; forget keys pressed during the animation
     call waitkeycl                   ; wait for any key, clouds keep moving
 
-    ;fade the main screen out to black
-    mov bl, 16
-mfout:
-    call fadeto
-    mov cx, 2
-    call delayf
-    dec bl
-    jns mfout
+    call fadeout                     ; main screen fades to black
 
-    ;the game screen is drawn while the screen is black (same sunset colours)
-    call drawscene
+    ;the game screen is drawn while the screen is black
+    call resetstate
+    call buildgame
+    call fadein
+    call chase                       ; story: a big dino appears, the little one runs away
+    jmp rungame
 
-    ;clouds (x, y, colour)
-    CLOUD 20,  25, 8                 ; pink
-    CLOUD 130, 45, 8                 ; pink
-    CLOUD 230, 20, 9                 ; yellow
-    CLOUD 60,  80, 9                 ; yellow
-
-    ;dino: body plus the first running leg frame
-    call drawdino
-    call capdinos                    ; keep a fast copy of the dino pixels
-
-    ;score: each character is 3x5 from the font (2x2 blocks = 6x10 pixels)
-
-    ;part 1: "HI 02547" in grey
-    mov di, hitxt                    ; pointer to the grey text
-    mov ax, 200                      ; x
-    mov si, 7                        ; colour: grey
-hichar:
-    mov bl, [di]
-    cmp bl, 0FFh                     ; end of text?
-    je hidone
-    cmp bl, 12                       ; space? draw nothing
-    je hinext
-    push di                          ; save text pointer
-    push ax                          ; save this character's x
-    xor bh, bh
-    mov di, bx
-    shl di, 4                        ; index*16
-    sub di, bx                       ; index*15 = offset into the font
-    add di, font
-    mov bx, 8                        ; y
-    mov bp, 5                        ; 5 rows
-hirow:
-    push ax
-    mov cx, 3                        ; 3 columns
-hicol:
-    cmp byte [di], '#'
-    jne hiskip
-    push cx
-    mov cx, 2
-    mov dx, 2
-    call fillrect
-    pop cx
-hiskip:
-    inc di
-    add ax, 2
-    loop hicol
-    pop ax
-    add bx, 2
-    dec bp
-    jnz hirow
-    pop ax
-    pop di
-hinext:
-    inc di                           ; next character
-    add ax, 8                        ; 6 pixel glyph + 2 gap
-    jmp hichar
-hidone:
-
-    ;part 2: the real score in white
-    call drawscore
-
-    ;fade the game screen in, then a short pause before it starts
-    mov bl, 0
-gfin:
-    call fadeto
-    mov cx, 2
-    call delayf
-    inc bl
-    cmp bl, 16
-    jbe gfin
-    mov cx, 25
+    ;play again after a crash: same screen, no big dino this time
+restart:
+    call fadeout
+    call resetstate
+    call buildgame
+    call fadein
+    mov cx, 20
     call delayf
 
+rungame:
     ;random seed: read the BIOS tick counter from memory 0040:006C
     push ds
     mov ax, 0x0040
@@ -159,24 +95,8 @@ gfin:
     mov ax, [0x006C]
     pop ds
     mov [seed], ax
-
-    ;hook int 9 (keyboard) and int 8 (timer), old ones are saved first
-    mov ax, 0x3509                   ; DOS: get vector of int 9
-    int 0x21
-    mov [oldint9], bx
-    mov [oldint9+2], es
-    mov ax, 0x3508                   ; DOS: get vector of int 8
-    int 0x21
-    mov [oldint8], bx
-    mov [oldint8+2], es
-    mov ax, 0xA000                   ; es back to the screen
-    mov es, ax
-    mov dx, kbisr
-    mov ax, 0x2509                   ; DOS: set vector of int 9
-    int 0x21
-    mov dx, timerisr
-    mov ax, 0x2508                   ; DOS: set vector of int 8
-    int 0x21
+    call flushkeys
+    call hook                        ; our int 8 and int 9 handlers in
 
     ;game loop: one frame per pass
 gameloop:
@@ -188,6 +108,14 @@ gameloop:
 noesc:
 
     call waitframe                   ; wait for the retrace, sets the speed
+    call beeptick                    ; switch the speaker off when a sound is over
+
+    cmp word [rampcnt], 0            ; start of a run: slow first, then full speed
+    je noramp
+    dec word [rampcnt]
+    jnz noramp
+    mov word [roadspeed], 4
+noramp:
 
     call scrollroad                  ; road moves every frame (bottom rows)
 
@@ -196,6 +124,13 @@ noesc:
     call updatejump                  ; move the dino and draw it
     jmp dinodone
 onground:
+    mov al, [duckkey]                ; down arrow held = duck
+    cmp al, [ducking]
+    je nodchange
+    mov [ducking], al                ; pose changed: draw the new one at once
+    mov byte [blitopq], 1
+    call dinoblit
+nodchange:
     inc word [legtick]               ; legs swap every 'legrate' frames
     mov ax, [legtick]
     cmp ax, [legrate]
@@ -206,10 +141,10 @@ onground:
     call dinoblit
 dinodone:
 
-    call spawncactus                 ; maybe start a new cactus
+    call spawncactus                 ; maybe start a new obstacle
     call movecacti                   ; move, draw, check collisions
 
-    cmp byte [cactnear], 0           ; a cactus touched the dino's area?
+    cmp byte [cactnear], 0           ; an obstacle touched the dino's area?
     je nodino
     mov byte [blitopq], 0            ; then draw the dino again on top
     call dinoblit
@@ -221,21 +156,40 @@ nodino:
     call scrollclouds
 noclouds:
 
+    call addscore                    ; distance score, speed goes up every 100
+
     cmp byte [gameover], 1
-    je over
+    je crash
     jmp gameloop
 
-over:
-    jmp endscreen                    ; crash: show game over and the score
+    ;the dino hit something: low sound, the picture stays a second, then the end screen
+crash:
+    mov ax, 9000                     ; about 130 Hz
+    mov cx, 15
+    call beep
+    mov cx, 40
+crwait:
+    call waitframe
+    call beeptick
+    loop crwait
+    call speakeroff
+    call unhook
+    jmp endscreen
 
+;leave the game (from the ESC question or the end screen)
+quitgame:
+    call unhook
+    call checkhi                     ; keep a new record in the file
 exitgame:
+    call speakeroff
     mov ax, 0x0003
     int 0x10
     mov ax, 0x4C00
     int 0x21
 
-;keyboard handler (int 9)
-;space or up arrow = jump, ESC = exit question
+;keyboard handler (int 9), chained to the BIOS handler like example 9.4 of the book
+;space or up arrow = jump, down arrow = duck while held, ESC = exit question
+;press code has bit 7 clear, release code has bit 7 set
 kbisr:
     push ax
     in al, 0x60                      ; scan code of the key
@@ -243,9 +197,19 @@ kbisr:
     je kbjump
     cmp al, 0x48                     ; up arrow pressed?
     je kbjump
+    cmp al, 0x50                     ; down arrow pressed?
+    je kbduck
+    cmp al, 0xD0                     ; down arrow released?
+    je kbunduck
     cmp al, 0x01                     ; ESC pressed?
     jne kbend
     mov byte [cs:escflag], 1
+    jmp kbend
+kbduck:
+    mov byte [cs:duckkey], 1
+    jmp kbend
+kbunduck:
+    mov byte [cs:duckkey], 0
     jmp kbend
 kbjump:
     cmp byte [cs:jumping], 0         ; already in the air? ignore
@@ -269,22 +233,488 @@ tmend:
     pop ax
     jmp far [cs:oldint8]
 
-; puts the old int 8 and int 9 handlers back
+; saves the old int 8 / int 9 vectors and puts ours in the IVT (book: hooking an interrupt)
+hook:
+    cmp byte [hooked], 0
+    jne hkdone
+    xor ax, ax
+    mov es, ax                       ; es = IVT base
+    mov ax, [es:9*4]
+    mov [oldint9], ax                ; old keyboard offset
+    mov ax, [es:9*4+2]
+    mov [oldint9+2], ax              ; old keyboard segment
+    mov ax, [es:8*4]
+    mov [oldint8], ax                ; old timer offset
+    mov ax, [es:8*4+2]
+    mov [oldint8+2], ax              ; old timer segment
+    cli                              ; no interrupt while a vector is half written
+    mov word [es:9*4], kbisr
+    mov [es:9*4+2], cs
+    mov word [es:8*4], timerisr
+    mov [es:8*4+2], cs
+    sti
+    mov byte [hooked], 1
+    mov ax, 0xA000                   ; es back to the screen
+    mov es, ax
+hkdone:
+    ret
+
+; puts the old int 8 and int 9 handlers back (book: unhooking interrupt)
 unhook:
-    push ds
-    mov dx, [oldint9]
+    cmp byte [hooked], 0
+    je uhdone
+    xor ax, ax
+    mov es, ax
+    cli
+    mov ax, [oldint9]
+    mov [es:9*4], ax
     mov ax, [oldint9+2]
-    mov ds, ax
-    mov ax, 0x2509
-    int 0x21
-    pop ds
-    push ds
-    mov dx, [oldint8]
+    mov [es:9*4+2], ax
+    mov ax, [oldint8]
+    mov [es:8*4], ax
     mov ax, [oldint8+2]
-    mov ds, ax
-    mov ax, 0x2508
+    mov [es:8*4+2], ax
+    sti
+    mov byte [hooked], 0
+    mov byte [duckkey], 0
+    mov ax, 0xA000
+    mov es, ax
+uhdone:
+    ret
+
+; ================= GAME SETUP =================
+
+; palette fades: 16 steps to black / back to the normal colours in palbuf
+fadeout:
+    push bx
+    push cx
+    mov bl, 16
+fo1:
+    call fadeto
+    mov cx, 2
+    call delayf
+    dec bl
+    jns fo1
+    pop cx
+    pop bx
+    ret
+
+fadein:
+    push bx
+    push cx
+    mov bl, 0
+fi1:
+    call fadeto
+    mov cx, 2
+    call delayf
+    inc bl
+    cmp bl, 16
+    jbe fi1
+    pop cx
+    pop bx
+    ret
+
+; everything a new run starts with
+resetstate:
+    xor ax, ax
+    mov [score], ax
+    mov [distacc], ax
+    mov [jumpstep], ax
+    mov [jumpoff], ax
+    mov [legtick], ax
+    mov [beepleft], ax
+    mov [roadpos], ax
+    mov [legframe], al
+    mov [gameover], al
+    mov [escflag], al
+    mov [jumping], al
+    mov [ducking], al
+    mov [facing], al
+    mov [duckkey], al
+    mov [cactnear], al
+    mov [cloudflag], al
+    mov [newrec], al
+    mov [cacton], al
+    mov [cacton+1], al
+    mov [cacton+2], al
+    mov word [roadspeed], 2          ; the dino starts slowly ...
+    mov word [rampcnt], 45           ; ... and runs at full speed after 45 frames
+    mov word [nextgap], 400
+    mov word [dinoy], 132
+    ret
+
+; the whole game screen: sky, road, clouds, dino and the score line
+buildgame:
+    call drawscene
+    CLOUD 20,  25, 8                 ; pink
+    CLOUD 130, 45, 8                 ; pink
+    CLOUD 230, 20, 9                 ; yellow
+    CLOUD 60,  80, 9                 ; yellow
+    call capdinos                    ; draws the dino and keeps a fast copy of every pose
+    call drawhud
+    ret
+
+; "HI 00000 00000" at the top right
+drawhud:
+    mov word [gscale], 2
+    mov word [gcols], 3
+    mov word [grows], 5
+    mov word [gcol], 7               ; grey
+    mov si, font+10*15               ; H
+    mov ax, 200
+    mov bx, 8
+    call drawglyph
+    mov si, font+11*15               ; I
+    mov ax, 208
+    call drawglyph
+    push word [hiscore]              ; parameters go on the stack (book chapter 5.5)
+    mov ax, 224
+    push ax
+    mov ax, 7
+    push ax
+    call drawnum
+    call drawscore
+    ret
+
+; the current score in white
+drawscore:
+    push ax
+    push word [score]
+    mov ax, 272
+    push ax
+    mov ax, 15
+    push ax
+    call drawnum
+    pop ax
+    ret
+
+; turns the number on the stack into 5 digits in numbuf (divide by 10, like printnum in the book)
+; push number / call todigits
+todigits:
+    push bp
+    mov bp, sp
+    push ax
+    push bx
+    push cx
+    push dx
+    push di
+    mov ax, [bp+4]                   ; the number
+    mov bx, 10
+    mov di, numbuf+4                 ; last digit first
+    mov cx, 5
+tdloop:
+    xor dx, dx                       ; dx:ax / 10
+    div bx
+    mov [di], dl                     ; remainder = next digit
+    dec di
+    loop tdloop
+    pop di
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    pop bp
+    ret 2
+
+; draws a 5 digit number at y = 8 with the 3x5 font in 2x2 squares
+; push number / push x / push colour / call drawnum
+drawnum:
+    push bp
+    mov bp, sp
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+    push word [bp+8]                 ; number
+    call todigits
+    mov ax, [bp+6]                   ; erase the old digits
+    mov bx, 8
+    mov cx, 40
+    mov dx, 10
+    call skyfill
+    mov ax, [bp+4]
+    mov [gcol], ax                   ; colour
+    mov word [gscale], 2
+    mov word [gcols], 3
+    mov word [grows], 5
+    mov ax, [bp+6]                   ; x
+    xor di, di
+dnloop:
+    mov dl, [numbuf+di]
+    xor dh, dh
+    mov si, dx
+    shl si, 4
+    sub si, dx                       ; digit*15 = offset into the font
+    add si, font
+    call drawglyph
+    add ax, 8                        ; 6 pixel digit + 2 gap
+    inc di
+    cmp di, 5
+    jb dnloop
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    pop bp
+    ret 6
+
+; the score grows with the distance: 1 point every 16 pixels of road
+; every 100 points: a short beep and the game gets faster (up to 8 pixels a frame)
+addscore:
+    mov ax, [roadspeed]
+    add [distacc], ax
+    cmp word [distacc], 16
+    jb asdone
+    sub word [distacc], 16
+    inc word [score]
+    call drawscore
+    mov ax, [score]
+    xor dx, dx
+    mov bx, 100
+    div bx                           ; dx = score mod 100
+    cmp dx, 0
+    jne asdone
+    mov ax, 1193                     ; 1000 Hz
+    mov cx, 6
+    call beep
+    cmp word [roadspeed], 8
+    jae asdone
+    add word [roadspeed], 2          ; stays even (the cactus code needs that)
+asdone:
+    ret
+
+; new record? keep it and write it to the file
+checkhi:
+    mov ax, [score]
+    cmp ax, [hiscore]
+    jbe chdone
+    mov [hiscore], ax
+    mov byte [newrec], 1
+    call savehi
+chdone:
+    ret
+
+; reads the 2 byte high score from DINOHI.DAT (int 21h 3Dh, 3Fh, 3Eh), no file = 0
+loadhi:
+    mov ax, 0x3D00                   ; open existing file, read only
+    mov dx, hifile
     int 0x21
-    pop ds
+    jc lhdone                        ; no file yet
+    mov bx, ax                       ; file handle
+    mov ah, 0x3F                     ; read
+    mov cx, 2
+    mov dx, hiscore
+    int 0x21
+    mov ah, 0x3E                     ; close
+    int 0x21
+lhdone:
+    ret
+
+; writes the high score (int 21h 3Ch create, 40h write, 3Eh close)
+savehi:
+    mov ah, 0x3C
+    xor cx, cx                       ; normal file
+    mov dx, hifile
+    int 0x21
+    jc shdone
+    mov bx, ax
+    mov ah, 0x40
+    mov cx, 2
+    mov dx, hiscore
+    int 0x21
+    mov ah, 0x3E
+    int 0x21
+shdone:
+    ret
+
+; ================= SOUND (PC speaker = PIT channel 2) =================
+
+; AX = PIT divisor (1193180 / frequency), CX = how many frames it plays
+beep:
+    mov [beepleft], cx
+; AX = divisor, plays until speakeroff
+tone:
+    push ax
+    mov al, 0xB6                     ; channel 2, low then high byte, square wave
+    out 0x43, al
+    pop ax
+    out 0x42, al                     ; low byte of the divisor
+    mov al, ah
+    out 0x42, al                     ; high byte
+    in al, 0x61
+    or al, 3                         ; speaker on, connected to the timer
+    out 0x61, al
+    ret
+
+; called once a frame, stops the sound when its frames are over
+beeptick:
+    cmp word [beepleft], 0
+    je btdone
+    dec word [beepleft]
+    jnz btdone
+    call speakeroff
+btdone:
+    ret
+
+speakeroff:
+    push ax
+    in al, 0x61
+    and al, 0xFC                     ; clear the two speaker bits
+    out 0x61, al
+    pop ax
+    ret
+
+; ================= STORY: THE BIG DINO =================
+; 1. the little dino stands still, facing right
+; 2. it looks back to the left (mirrored picture)
+; 3. a big long-neck dino pushes its head in from the left edge, with a low growl
+; 4. the little dino's eyes go wide, a "!" pops up, the big dino roars
+; 5. the little dino jumps, turns to the right in the air and lands
+; 6. the big head is left behind (slides back out), then the game starts running
+
+chase:
+    mov cx, 30
+    call delayf                      ; 1. standing still
+
+    mov byte [facing], 1             ; 2. look left
+    call clearbox
+    call drawdino
+    mov cx, 20
+    call delayf
+
+    mov word [bigx], -44             ; 3. the big head comes in, 2 pixels a frame
+    mov ax, 12000                    ; low growl, about 100 Hz
+    call tone
+chin:
+    call waitframe
+    call drawbig
+    add word [bigx], 2
+    cmp word [bigx], 12
+    jle chin
+    call speakeroff
+
+    mov byte [blitopq], 1            ; 4. scared pose (facing left, eyes wide)
+    call dinoblit
+    RECT 36, 110, 10, 18, 15         ; white bubble
+    RECT 40, 128, 2,  3,  15         ; little tail down to the dino
+    RECT 40, 113, 2,  8,  12         ; red "!"
+    RECT 40, 123, 2,  2,  12
+    mov ax, 8000                     ; roar, about 150 Hz
+    mov cx, 25
+    call beep
+    mov cx, 25
+chroar:
+    call waitframe
+    call beeptick
+    loop chroar
+    mov ax, 36                       ; bubble away
+    mov bx, 110
+    mov cx, 10
+    mov dx, 21
+    call skyfill
+
+    mov byte [jumping], 1            ; 5. jump ...
+    mov word [jumpstep], 0
+chjump:
+    call waitframe
+    call beeptick
+    cmp word [jumpstep], 8           ; ... top of the jump: turn to the right
+    jne chnoturn
+    mov byte [facing], 0
+chnoturn:
+    call updatejump                  ; draws the pose that matches 'facing'
+    cmp byte [jumping], 0
+    jne chjump
+    call speakeroff
+
+chout:                               ; 6. the big head slides back out
+    call waitframe
+    sub word [bigx], 6
+    call drawbig
+    cmp word [bigx], -44
+    jg chout
+    xor ax, ax
+    mov bx, 50
+    mov cx, 58
+    mov dx, 34
+    call skyfill
+    ret
+
+; draws the big dino at x = [bigx]: the neck from the left edge, then the head
+; the band x 0-57, y 50-83 is pure sky, so it is simply painted over each frame
+drawbig:
+    xor ax, ax                       ; wipe the old picture
+    mov bx, 50
+    mov cx, 58
+    mov dx, 34
+    call skyfill
+    mov cx, [bigx]                   ; neck width = head x + 2
+    add cx, 2
+    cmp cx, 0
+    jle dbghead                      ; head still off the screen: no neck yet
+    xor ax, ax
+    mov bx, 62
+    mov dx, 1
+    mov si, 0
+    call fillrect                    ; black top line of the neck
+    mov bx, 77
+    call fillrect                    ; black bottom line
+    mov bx, 63
+    mov dx, 14
+    mov si, 21
+    call fillrect                    ; thick dark neck
+    mov bx, 72
+    mov dx, 3
+    mov si, 20
+    call fillrect                    ; lighter belly stripe along the neck
+dbghead:
+    mov di, bighead
+    mov ax, [bigx]
+    mov bx, 52
+    mov word [bmpcols], 22
+    mov word [bmprows], 15
+    mov byte [bmpopaque], 0
+    call drawbmp                     ; drawbmp skips the part left of x = 0
+    ret
+
+; makes mirrored copies of the dino body and legs (each row read backwards)
+makeflip:
+    mov si, dino
+    mov di, dinoflip
+    mov cx, 15                       ; 15 body rows
+    call fliprows
+    mov si, dinorun1
+    mov di, legflip
+    mov cx, 5                        ; 5 leg rows
+    call fliprows
+    ret
+
+; SI = source rows, DI = destination, CX = rows, every row is 21 bytes
+fliprows:
+frrow:
+    push cx
+    mov cx, 21
+    add si, 20                       ; last character of the row
+frcol:
+    mov al, [si]
+    mov [di], al
+    dec si                           ; source goes right to left
+    inc di                           ; destination goes left to right
+    loop frcol
+    add si, 22                       ; si is 1 before the row now: jump to the next row
+    pop cx
+    loop frrow
+    ret
+
+; big round eyes for the scared pose (the dino faces left)
+wideeyes:
+    RECT 43, 138, 6, 8, 0            ; black ring
+    RECT 44, 139, 4, 6, 15           ; white eye
+    RECT 44, 141, 2, 2, 12           ; red pupil, looking left
     ret
 
 ; ================= OPENING ANIMATION (like the reference video) =================
@@ -826,6 +1256,7 @@ restorebar:
 ; ESC was pressed: ask, Y = leave, anything else = continue
 escscreen:
     mov byte [escflag], 0
+    call speakeroff
     call savebar
     call drawbox
     mov dh, 12
@@ -850,16 +1281,18 @@ escscreen:
     jne escout
     mov byte [jumping], 0
 escout:
+    mov byte [escflag], 0            ; ESC used as the answer must not ask again
     ret
 escyes:
-    jmp endscreen
+    jmp quitgame
 
-; game over screen: big title, the score, any key closes the game
+; game over screen: big title, the score, SPACE = play again, ESC = exit
 endscreen:
-    call unhook
+    call checkhi                     ; a new record goes into the file
     call setpal                      ; same sunset colours as the game
     mov word [dinoy], 132
     mov byte [legframe], 0
+    mov byte [ducking], 0
     call drawscene
     CLOUD 8,   84, 8                 ; pink
     CLOUD 262, 70, 9                 ; yellow
@@ -876,6 +1309,8 @@ endscreen:
     call setcursor
     mov si, yourtxt
     call printstr
+    push word [score]                ; score -> 5 digits in numbuf
+    call todigits
     mov word [gscale], 4
     mov word [gcol], 17              ; shadow
     mov ax, 126
@@ -885,9 +1320,17 @@ endscreen:
     mov ax, 122
     mov bx, 80
     call bigscore
-    mov ax, 125                      ; small green box, bottom middle
+    cmp byte [newrec], 0
+    je esnonew
+    mov word [gscale], 2
+    mov word [gcol], 15
+    mov si, newtxt
+    mov bx, 108
+    call drawcentered
+esnonew:
+    mov ax, 100                      ; small green box, bottom middle
     mov bx, 188
-    mov cx, 70
+    mov cx, 120
     mov dx, 11
     mov si, 18
     call fillrect
@@ -896,14 +1339,40 @@ endscreen:
     mov si, exittxt
     mov bx, 191
     call drawcentered
-    call flushkeys
+    call flushkeys                   ; keys pressed while crashing are thrown away
+eswait:
     mov ah, 0
     int 0x16
+    cmp al, ' '
+    je esagain
+    cmp ah, 0x48                     ; up arrow
+    je esagain
+    cmp al, 27                       ; ESC
+    je esexit
+    jmp eswait
+esagain:
+    jmp restart
+esexit:
     jmp exitgame
 
 ; one step of the jump, the height comes from jumptab
 ; the dino is drawn on top of the old picture, only the strip it left is erased
 updatejump:
+    cmp word [jumpstep], 0           ; first step: stand up and play the jump sound
+    jne ujgo
+    mov byte [ducking], 0
+    mov ax, 1491                     ; 800 Hz
+    mov cx, 3
+    call beep
+ujgo:
+    cmp byte [duckkey], 0            ; down arrow in the air = fall faster
+    je ujnofall
+    cmp word [jumpstep], 7
+    jb ujnofall
+    cmp word [jumpstep], 15
+    jae ujnofall
+    mov word [jumpstep], 15          ; skip the floating part
+ujnofall:
     mov bx, [jumpstep]
     shl bx, 1
     mov ax, [jumptab+bx]
@@ -912,7 +1381,7 @@ updatejump:
     sub bx, ax                       ; bx = new top y
     mov cx, [dinoy]                  ; cx = old top y
     cmp bx, cx
-    je ujstep                        ; same height: nothing to draw
+    je ujsame                        ; same height: nothing to move
     jl ujup
     mov dx, bx                       ; moved down: strip at the top
     sub dx, cx
@@ -930,9 +1399,9 @@ ujerase:
     call skyfill
     pop bx
     mov [dinoy], bx
+ujsame:
     mov byte [blitopq], 1            ; opaque: sky is painted too, no blinking
     call dinoblit
-ujstep:
     inc word [jumpstep]
     cmp word [jumpstep], 23          ; last entry of jumptab done?
     jb ujout
@@ -941,90 +1410,8 @@ ujstep:
 ujout:
     ret
 
-; adds 1 to the 5 score digits and draws them again
-incscore:
-    push bx
-    mov bx, 4                        ; last digit
-isloop:
-    inc byte [scoretxt+bx]
-    cmp byte [scoretxt+bx], 10
-    jb isdone
-    mov byte [scoretxt+bx], 0        ; 9 + 1 = 0 and carry to the left
-    dec bx
-    jns isloop
-isdone:
-    call drawscore
-    pop bx
-    ret
-
-; draws the white score at the top right
-drawscore:
-    push ax
-    push bx
-    push cx
-    push dx
-    push si
-    push di
-    push bp
-    mov ax, 272                      ; erase the old digits
-    mov bx, 8
-    mov cx, 40
-    mov dx, 10
-    call skyfill
-    mov di, scoretxt                 ; pointer to the white text
-    mov ax, 272                      ; x
-    mov si, 15                       ; colour: white
-scorechar:
-    mov bl, [di]
-    cmp bl, 0FFh                     ; end of text?
-    je scoredone
-    cmp bl, 12                       ; space? draw nothing
-    je scorenext
-    push di                          ; save text pointer
-    push ax                          ; save this character's x
-    xor bh, bh
-    mov di, bx
-    shl di, 4                        ; index*16
-    sub di, bx                       ; index*15 = offset into the font
-    add di, font
-    mov bx, 8                        ; y
-    mov bp, 5                        ; 5 rows
-scorerow:
-    push ax
-    mov cx, 3                        ; 3 columns
-scorecol:
-    cmp byte [di], '#'
-    jne scoreskip
-    push cx
-    mov cx, 2
-    mov dx, 2
-    call fillrect
-    pop cx
-scoreskip:
-    inc di
-    add ax, 2
-    loop scorecol
-    pop ax
-    add bx, 2
-    dec bp
-    jnz scorerow
-    pop ax
-    pop di
-scorenext:
-    inc di                           ; next character
-    add ax, 8                        ; 6 pixel glyph + 2 gap
-    jmp scorechar
-scoredone:
-    pop bp
-    pop di
-    pop si
-    pop dx
-    pop cx
-    pop bx
-    pop ax
-    ret
-
-; dino colours: palette entries 10-14, 15 white, 16 gold, 17 dark plum, 18 box green
+; dino colours: palette entries 10-14, 15 white, 16 gold, 17 dark plum, 18 box green,
+; 19 fire orange, 20 rock, 21 dark rock
 setdinopal:
     mov dx, 0x3C8
     mov al, 10                       ; start writing at palette index 10
@@ -1082,6 +1469,24 @@ setdinopal:
     out dx, al
     mov al, 14
     out dx, al
+    mov al, 63                       ; index 19: fire orange (63,30,4)
+    out dx, al
+    mov al, 30
+    out dx, al
+    mov al, 4
+    out dx, al
+    mov al, 34                       ; index 20: rock brown (34,24,18)
+    out dx, al
+    mov al, 24
+    out dx, al
+    mov al, 18
+    out dx, al
+    mov al, 20                       ; index 21: dark rock (20,13,10)
+    out dx, al
+    mov al, 13
+    out dx, al
+    mov al, 10
+    out dx, al
     ret
 
 ; sky, ground and the road, used by every screen
@@ -1107,16 +1512,57 @@ drawcactus:
     call drawbmp
     ret
 
-; copies the dino from the screen into dinopix0 / dinopix1 (one per leg frame)
+; draws every pose once and copies it from the screen into its buffer
+; pose 0/1 = running legs, pose 2/3 = ducking with running legs, pose 4 = scared, facing left
 capdinos:
-    mov di, dinopix0
+    xor bx, bx                       ; pose number
+cdloop:
+    mov al, bl
+    and al, 1
+    mov [legframe], al               ; bit 0 = leg frame
+    mov al, bl
+    shr al, 1
+    mov [ducking], al                ; bit 1 = ducking
+    call clearbox
+    push bx
+    call drawdino
+    pop bx
+    push bx
+    shl bx, 1
+    mov di, [dinopixtab+bx]
     call capture
-    mov byte [legframe], 1
-    call drawlegs
-    mov di, dinopix1
+    pop bx
+    inc bx
+    cmp bx, 4
+    jb cdloop
+    mov byte [legframe], 0           ; pose 4: facing left, scared (for the story)
+    mov byte [ducking], 0
+    mov byte [facing], 1
+    call clearbox
+    call drawdino
+    call wideeyes
+    mov di, dinopix4
     call capture
-    mov byte [legframe], 0
-    call drawlegs
+    mov byte [facing], 0             ; leave the standing dino on the screen
+    call clearbox
+    call drawdino
+    ret
+
+; sky over the 42 x 40 dino box
+clearbox:
+    push ax
+    push bx
+    push cx
+    push dx
+    mov ax, 30
+    mov bx, 132
+    mov cx, 42
+    mov dx, 40
+    call skyfill
+    pop dx
+    pop cx
+    pop bx
+    pop ax
     ret
 
 ; DI = buffer, copies the 42 x 40 box at x 30, y 132
@@ -1151,11 +1597,16 @@ dinoblit:
     push si
     push di
     push bp
-    mov si, dinopix0
-    cmp byte [legframe], 0
-    je dbgo
-    mov si, dinopix1
-dbgo:
+    mov bx, 8                        ; facing left: pose 4 (word index 8)
+    cmp byte [facing], 0
+    jne dbpose
+    mov bl, [ducking]                ; else pose = ducking*2 + leg frame
+    shl bl, 1
+    add bl, [legframe]
+    xor bh, bh
+    shl bx, 1
+dbpose:
+    mov si, [dinopixtab+bx]
     mov ax, [dinoy]
     mov bx, ax
     shl ax, 6
@@ -1304,7 +1755,7 @@ drawtitle:
     call drawword
     ret
 
-; the 5 score digits in the 3x5 font, AX=x BX=y, gscale, gcol
+; the 5 digits in numbuf (fill it with todigits first) in the 3x5 font, AX=x BX=y, gscale, gcol
 bigscore:
     push ax
     push bx
@@ -1316,7 +1767,7 @@ bigscore:
     mov word [grows], 5
     xor di, di
 bsloop:
-    mov dl, [scoretxt+di]
+    mov dl, [numbuf+di]
     xor dh, dh
     mov si, dx
     shl si, 4
@@ -1565,6 +2016,10 @@ dinohit:
     sub bx, [dinoy]
     shr bx, 1                        ; bx = dino row
     mov si, dino
+    cmp byte [ducking], 0
+    je dhbody
+    mov si, dinoduck
+dhbody:
     cmp bx, 15                       ; rows 15-19 are the legs
     jb dhrow
     sub bx, 15
@@ -1633,9 +2088,17 @@ sfdone:
     pop ax
     ret
 
-; dino body (first 15 rows) and the current legs, at height [dinoy]
+; dino body (first 15 rows, standing or ducking) and the current legs, at height [dinoy]
 drawdino:
     mov di, dino
+    cmp byte [ducking], 0
+    je ddbody
+    mov di, dinoduck                 ; low head for ducking
+ddbody:
+    cmp byte [facing], 0
+    je ddface
+    mov di, dinoflip                 ; looking back to the left
+ddface:
     mov ax, 30                       ; x
     mov bx, [dinoy]                  ; y (132 on the ground)
     mov word [bmpcols], 21
@@ -1647,30 +2110,14 @@ drawdino:
     je ddlegs
     mov di, dinorun2
 ddlegs:
+    cmp byte [facing], 0
+    je ddlegs2
+    mov di, legflip
+ddlegs2:
     mov ax, 30
     mov bx, [dinoy]
     add bx, 30                       ; legs start 15 rows down (15*2)
     mov word [bmprows], 5
-    call drawbmp
-    ret
-
-; erase old legs and draw the next leg frame (only on the ground)
-drawlegs:
-    mov ax, 38                       ; leg area: x 38-61, y 162-171
-    mov bx, 162
-    mov cx, 24
-    mov dx, 10
-    call skyfill
-    mov di, dinorun1
-    cmp byte [legframe], 0
-    je dllegs
-    mov di, dinorun2
-dllegs:
-    mov ax, 30
-    mov bx, 162
-    mov word [bmpcols], 21
-    mov word [bmprows], 5
-    mov byte [bmpopaque], 0
     call drawbmp
     ret
 
@@ -1768,7 +2215,13 @@ scrow:
     pop ds
     ret
 
-; starts a new cactus at x=320 when the gap is over
+;=================== RANDOM OBSTACLES ===================
+; every frame the gap to the next obstacle gets smaller by the road speed;
+; when it reaches 0 a free slot (of 3) gets a new obstacle at x = 320:
+;   type = random 0..3 -> 0 small cactus, 1 big cactus, 2 low fireball, 3 high fireball
+;          (before 150 points only 0..1, so the start is easy)
+;   next gap = speed*32 + random 0..127 pixels, so faster runs get longer gaps
+; the random numbers come from 'random' (seed = seed*25173 + 13849, seeded from the BIOS clock)
 spawncactus:
     mov ax, [roadspeed]
     sub [nextgap], ax                ; road moved, gap gets smaller
@@ -1786,7 +2239,11 @@ spfind:
 spfree:
     mov byte [cacton+bx], 1
     call random
-    and ah, 1                        ; random type: 0 = small, 1 = big
+    and ah, 3                        ; random type: 0 small cactus, 1 big cactus,
+    cmp word [score], 150            ; 2 low fireball, 3 high fireball
+    jae sptype
+    and ah, 1                        ; fireballs only after 150 points
+sptype:
     mov [cacttype+bx], ah
     mov si, bx
     shl si, 1                        ; word index
@@ -1795,12 +2252,14 @@ spfree:
     mov al, ah
     xor ah, ah
     and al, 127                      ; random 0-127
-    add ax, 120                      ; next gap: 120-247 pixels
+    mov dx, [roadspeed]              ; faster game = longer jumps = bigger gaps
+    shl dx, 5                        ; speed * 32
+    add ax, dx                       ; next gap: speed*32 + 0..127 pixels
     mov [nextgap], ax
 spdone:
     ret
 
-; moves cacti left, draws them and checks for a hit
+; moves obstacles left, draws them and checks for a hit
 movecacti:
     mov byte [cactnear], 0
     mov bx, 0                        ; slot number
@@ -1867,7 +2326,6 @@ mcslow:
     jg mcvisible
     pop bx
     mov byte [cacton+bx], 0          ; free the slot
-    call incscore                    ; the dino got past this cactus: +1
     jmp mcnext
 mcvisible:
     mov bx, dx                       ; draw it, '.' painted with sky
@@ -1894,11 +2352,26 @@ mcfar:
     sub bp, 2                        ; cactus right edge
     cmp bp, 32                       ; dino hitbox left edge
     jle mcnohit
-    mov bp, [bmprows]                ; cactus height in pixels
+    ;up and down: obstacle rows dy+3 .. dy+height-3 against the dino rows
+    ;dinoy+6 (standing) or dinoy+14 (ducking) .. dinoy+34 (a little below the feet is allowed)
+    mov bp, dx
+    add bp, 3                        ; obstacle top
+    mov si, [dinoy]
+    add si, 34                       ; dino bottom
+    cmp bp, si
+    jg mcnohit                       ; obstacle is below the dino's feet
+    mov bp, [bmprows]
     shl bp, 1
-    sub bp, 8                        ; dino is allowed to touch the top a bit
-    cmp [jumpoff], bp                ; jumped high enough to be above it?
-    jge mcnohit
+    add bp, dx
+    sub bp, 3                        ; obstacle bottom
+    mov si, [dinoy]
+    add si, 6                        ; standing: top of the head
+    cmp byte [ducking], 0
+    je mchead
+    add si, 8                        ; ducking: the head is 8 rows lower
+mchead:
+    cmp bp, si
+    jl mcnohit                       ; obstacle is above the dino's head
     mov byte [gameover], 1           ; boxes overlap: hit!
 mcnohit:
     pop bx
@@ -2055,6 +2528,25 @@ dinorun2: db '....xx####xx###x.....'
 ; dinorun1 = back foot down, front foot lifted
 ; dinorun2 = front foot down, back foot lifted
 
+dinoduck: db '.....................'
+          db '.....................'
+          db '.....................'
+          db '.....................'
+          db '.....................'
+          db '.....................'
+          db '.............xx..xx..'
+          db '............x^^xx^^x.'
+          db '.x...xx^x..x########x'
+          db 'x#xxx^x##xx##xx#####x'
+          db 'x##^x######x#oo#####x'
+          db 'x###########x###vxvxx'
+          db 'x##########++x+++++x.'
+          db '.x#########++++#xxx..'
+          db '..xx######++###x.....'
+
+; ducking body: 21 x 15 like the first 15 rows of 'dino', the head is pushed down
+; and forward, the legs come from dinorun1 / dinorun2 as usual
+
 cactus1:  db '...xx...'
           db '..xc+x..'
           db '.xxc+x..'
@@ -2091,6 +2583,37 @@ cactus2:  db '....xx....'
 ; cactus2 = big cactus, 10 x 17 (20 x 34 pixels)
 ; 'x' = black outline, 'c' = cactus green (palette 14), '+' = light stripe (palette 13)
 
+fireball: db '...xxx...y..'
+          db '..xrrrx.fyy.'
+          db '.xrrdrrxffyy'
+          db 'xrrrrdrxfffy'
+          db 'xrdrrrrxffyw'
+          db '.xrrrdrxffy.'
+          db '..xrrrx.fy..'
+          db '...xxx...y..'
+
+; fireball: a flying burning rock, 12 x 8 (24 x 16 pixels), flies to the left
+; 'r' = rock (palette 20), 'd' = dark rock (21), 'f' = fire (19), 'y' = yellow (9), 'w' = white
+
+bighead:  db '......x..x..x.........'
+          db '.....xdxxdxxdx........'
+          db '...xxddddddddddxx.....'
+          db '..xddddddddxxxdddx....'
+          db '.xdddddddddyyoxddddx..'
+          db 'xddddddddddddddddddddx'
+          db 'xdddddddddddddddddddx.'
+          db 'xddddddddddxxxxxxxxx..'
+          db 'xdddddddddxv.v.v.v.v..'
+          db 'xddddddddx............'
+          db 'xddddddddx............'
+          db 'xddddddddxv.v.v.v.....'
+          db 'xdddddddddxxxxxxxxx...'
+          db '.xrrrrrrrrrrrrrrx.....'
+          db '..xxxxxxxxxxxxxx......'
+
+; big long-neck dino head for the story: 22 x 15 (44 x 30 pixels), spikes, angry eye, open jaws
+; 'd' = dark skin (palette 21), 'r' = light jaw (20), 'y' = yellow eye, 'o' = red pupil, 'v' = teeth
+
 road:     db '################################################################'
           db '.........###.........................##.............#...........'
           db '................................................................'
@@ -2115,6 +2638,11 @@ colmap:   db 'x', 0                  ; outline: black
           db 'o', 12                 ; eye: red
           db 'v', 15                 ; teeth: white
           db 'c', 14                 ; cactus: dark green
+          db 'r', 20                 ; rock
+          db 'd', 21                 ; dark rock
+          db 'f', 19                 ; fire orange
+          db 'y', 9                  ; fire yellow
+          db 'w', 15                 ; fire white
           db 0
 
 ;font: each character is 3x5, '#' = draw, '.' = empty (15 bytes each)
@@ -2191,8 +2719,8 @@ font:   db '###'
         db '###'   ; 11 = I
 
 ;score text: each number is a font index: 0-9 = digits, 10 = H, 11 = I, 12 = space, 0FFh = end
-hitxt:    db 10, 11, 12, 0, 2, 5, 4, 7, 0FFh     ; "HI 02547" (grey)
-scoretxt: db 0, 0, 0, 0, 0, 0FFh                 ; current score (white), counts up
+numbuf:   db 0, 0, 0, 0, 0                       ; 5 digits made by todigits
+hifile:   db 'DINOHI.DAT', 0                     ; the high score is kept in this file
 
 titletxt: db 'DINORUSH', 0
 cardtxt:  db 'A GAME BY', 0
@@ -2201,10 +2729,11 @@ msg1:     db 'HELP ME FIND MY HOME', 0
 overtxt:  db 'GAME OVER', 0
 subtxt:   db 'BEYOND EXTINCTION', 0
 namestxt: db '25L-0776 & 25L-0750', 0           ; 19 chars
-infotxt:  db 'SPACE/UP jump | ESC exit', 0       ; 24 chars
+infotxt:  db 'UP jump DOWN duck ESC exit', 0     ; 26 chars
 starttxt: db 'Press any key to start', 0         ; 22 chars
 yourtxt:  db 'YOUR SCORE', 0
-exittxt:  db 'Any key to exit', 0                ; 15 chars
+exittxt:  db 'SPACE again   ESC exit', 0         ; 22 chars
+newtxt:   db 'NEW HIGH SCORE', 0
 esctxt1:  db 'Are you sure you want to exit the game?', 0
 esctxt2:  db 'Y = exit, any other key = resume', 0
 
@@ -2363,8 +2892,9 @@ glyphs:
     db '..#..'   ; V
 
 ; height of the dino above the ground in every frame of the jump (rises fast, stays, falls)
-jumptab:  dw 8, 15, 21, 26, 30, 33, 35, 36, 36, 36, 36, 36, 36, 36, 36
-          dw 35, 33, 30, 26, 21, 15, 8, 0
+jumptab:  dw 8, 16, 22, 26, 30, 32, 34, 36, 36, 36, 36, 36, 36, 36, 36
+          dw 34, 32, 30, 26, 22, 16, 8, 0
+; all heights are even: cacti sit on even rows and dinohit works in 2x2 blocks
 
 ;game settings: change these to tune the game
 roadspeed:  dw 4                     ; road and cacti move this many pixels per frame (keep it even)
@@ -2393,17 +2923,30 @@ blitopq:    db 0                     ; 1 = dinoblit paints sky around the dino
 txtcol:     db 15                    ; colour of printed text
 oldint8:    dw 0, 0                  ; old timer handler (offset, segment)
 oldint9:    dw 0, 0                  ; old keyboard handler (offset, segment)
+hooked:     db 0                     ; 1 = our int 8 / int 9 handlers are in
+duckkey:    db 0                     ; 1 = down arrow is held (set by int 9)
+ducking:    db 0                     ; 1 = the dino is drawn ducking
+score:      dw 0                     ; current score
+hiscore:    dw 0                     ; best score, from DINOHI.DAT
+newrec:     db 0                     ; 1 = this run beat the high score
+distacc:    dw 0                     ; road pixels since the last point
+rampcnt:    dw 0                     ; frames until full running speed
+beepleft:   dw 0                     ; frames until the speaker goes off
+facing:     db 0                     ; 1 = the dino looks to the left (story only)
+bigx:       dw 0                     ; x of the big dino's head (story only)
+dinopixtab: dw dinopix0, dinopix1, dinopix2, dinopix3, dinopix4
 
 ;cacti: up to 3 on screen at once
 cacton:     db 0, 0, 0               ; 1 = this slot has a cactus
 cacttype:   db 0, 0, 0               ; 0 = small, 1 = big
 cactx:      dw 0, 0, 0               ; x position (can go below 0)
 
-;cactus types: index 0 = small, 1 = big
-cactbmp:    dw cactus1, cactus2      ; bitmap
-cactcols:   dw 8, 10                 ; columns
-cactrows:   dw 13, 17                ; rows
-cacty:      dw 146, 138              ; top y (172 - rows*2, stands on the ground)
+;obstacle types: 0 = small cactus, 1 = big cactus, 2 = low fireball, 3 = high fireball
+cactbmp:    dw cactus1, cactus2, fireball, fireball
+cactcols:   dw 8, 10, 12, 12         ; columns
+cactrows:   dw 13, 17, 8, 8          ; rows
+cacty:      dw 146, 138, 152, 128    ; top y: cacti stand on the ground (172 - rows*2),
+                                     ; low fireball = jump over it, high fireball = duck under it
 
 ;drawbmp settings
 bmpcols:    dw 0
@@ -2427,7 +2970,14 @@ poph:       dw 0                     ; popbox final half height
 ty:         dw 0                     ; small text y
 wy:         dw 0
 
-palbuf:     times 768 db 0           ; copy of the 256 palette colours for the fade
-savebuf:    times 5120 db 0          ; copy of screen rows 96-111 for the ESC question
-dinopix0:   times 1680 db 0          ; dino pixels, leg frame 0 (42 x 40)
-dinopix1:   times 1680 db 0          ; dino pixels, leg frame 1
+;big buffers: uninitialised, they are not stored in the .COM file
+section .bss
+palbuf:     resb 768                 ; copy of the 256 palette colours for the fade
+savebuf:    resb 5120                ; copy of screen rows 96-111 for the ESC question
+dinopix0:   resb 1680                ; dino pixels, running, leg frame 0 (42 x 40)
+dinopix1:   resb 1680                ; running, leg frame 1
+dinopix2:   resb 1680                ; ducking, leg frame 0
+dinopix3:   resb 1680                ; ducking, leg frame 1
+dinopix4:   resb 1680                ; facing left, scared
+dinoflip:   resb 315                 ; mirrored dino body (21 x 15)
+legflip:    resb 105                 ; mirrored legs (21 x 5)
