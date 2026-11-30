@@ -1,6 +1,19 @@
 [org 0x100]
 jmp start
 
+pspEndSegment equ 2
+pauseBufferOffset equ 0x1000
+pauseBufferParagraphs equ 320*200/16
+catchWidth equ 84
+catchHeight equ 40
+briefX equ 148
+briefY equ 20
+briefWidth equ 168
+briefHeight equ 144
+openingY equ 76
+openingWidth equ 88
+openingHeight equ 96
+
 ; macro: x, y, w, h, colour
 %macro RECT 5
     mov ax, %1
@@ -9,12 +22,6 @@ jmp start
     mov dx, %4
     mov si, %5
     call fillrect
-%endmacro
-
-; macro: a small plus shaped sparkle (x, y, colour)
-%macro SPARK 3
-    RECT %1,   %2-2, 1, 5, %3        ; vertical line
-    RECT %1-2, %2,   5, 1, %3        ; horizontal line
 %endmacro
 
 ; macro: one call of the printcloud function (x, y, size, colour), parameters on the stack
@@ -30,18 +37,45 @@ jmp start
     call printcloud
 %endmacro
 
-;=================== MAIN: only a sequence of function calls ===================
+%macro CARD 4
+    mov si, %1
+    mov dx, %2*256+%3
+    mov bl, %4
+    call cardline
+%endmacro
+
+%macro BRIEF 3
+    mov si, %1
+    mov dx, %2*256+20
+    mov byte [txtcol], %3
+    call setcursor
+    call printstr
+%endmacro
+
+%macro PANEL 5
+    mov ax, %1*256+32
+    mov di, %2*160+%3*2
+    mov cx, %4
+    mov dx, %5
+    call cardfill
+%endmacro
+
+; MAIN: only a sequence of function calls
 start:
+    call initpausebuf
     call initvideo                   ; graphics mode 13h
     call setpal                      ; sunset colours
     call setdinopal                  ; dino, cactus, text colours
     call makeflip                    ; mirrored dino for looking back
     call loadhi                      ; high score from DINOHI.DAT (DOS file services)
-    call introscreen                 ; name, roll numbers, names, semester; waits for a key
     call resetstate                  ; score 0, no obstacles, slow start
     call buildgame                   ; main screen: road, clouds, dino, score
+    call readpal
     call fadein
-    call chase                       ; story: a big dino appears, the little one runs away
+    call openingscene
+    call wakeguardian
+    call introscreen
+    call chase
     call playgame                    ; the game, until a crash or ESC + Y
     call endscreen                   ; shows the score, waits for a key
     call exitgame                    ; text mode, back to DOS
@@ -55,50 +89,33 @@ initvideo:
     cld
     ret
 
-; intro screen: opening animation, the texts, wait for a key (int 16h), fade out
 introscreen:
-    call opening                     ; studio card, sky, land rising, title zoom
-    mov byte [txtcol], 9             ; yellow
-    mov dh, 8
-    mov dl, 11
-    call setcursor
-    mov si, subtxt
-    call printstr                    ; BIOS teletype (int 10h)
-    call helpbubble                  ; "HELP ME FIND MY HOME" above the dino
-    call introbox                    ; names, roll numbers, semester, keys
+    call savebrief
+    RECT briefX, briefY, briefWidth, briefHeight, 16
+    RECT briefX+2, briefY+2, briefWidth-4, briefHeight-4, 17
+    RECT briefX+8, 43, briefWidth-16, 1, 16
+    RECT briefX+8, 83, briefWidth-16, 1, 16
+    RECT briefX+8, 132, briefWidth-16, 16, 18
+    BRIEF titletxt, 3, 16
+    BRIEF subtxt, 4, 15
+    BRIEF briefingtxt, 6, 16
+    BRIEF jumptxt, 7, 15
+    BRIEF duckt, 8, 15
+    BRIEF othercontrolstxt, 9, 15
+    BRIEF playerone, 11, 15
+    BRIEF rollone, 12, 9
+    BRIEF playertwo, 13, 15
+    BRIEF rolltwo, 14, 9
+    BRIEF semtxt, 15, 15
+    BRIEF starttxt, 17, 15
     mov byte [txtcol], 15
-    call flushkeys                   ; forget keys pressed during the animation
-    call waitkeycl                   ; wait for any key, clouds keep moving
-    call fadeout
-    ret
-
-; green box at the bottom middle with the student details in the small 3x5 font
-introbox:
-    mov ax, 92
-    mov bx, 166
-    mov cx, 136
-    mov dx, 34
-    mov si, 18                       ; palette 18 = box green
-    call fillrect
-    mov word [gscale], 1
-    mov word [gcol], 15              ; white
-    mov si, peopletxt
-    mov bx, 168
-    call drawcentered
-    mov si, namestxt
-    mov bx, 174
-    call drawcentered
-    mov si, semtxt
-    mov bx, 180
-    call drawcentered
-    mov si, infotxt
-    mov bx, 186
-    call drawcentered
-    mov word [gcol], 9               ; yellow
-    mov si, starttxt
-    mov bx, 192
-    call drawcentered
-    ret
+    call flushkeys
+.wait:
+    xor ah, ah
+    int 0x16
+    cmp al, 13
+    jne .wait
+    jmp restorebrief
 
 ; the game: hook the interrupts, run frames until a crash or ESC + Y, unhook
 playgame:
@@ -114,18 +131,20 @@ playgame:
 pgloop:
     call gameframe
     cmp byte [quitreq], 0            ; ESC + Y
-    jne pgquit
-    cmp byte [gameover], 0           ; crash
+    jne pgstop
+    cmp byte [crashed], 0
     je pgloop
-    call crashpause
-pgquit:
-    call speakeroff
+pgstop:
     call unhook
+    call speakeroff
+    cmp byte [crashed], 0
+    je pgdone
+    call caughtscene
+pgdone:
     ret
 
 ; one frame of the game
 gameframe:
-    call flushkeys                   ; the BIOS buffer is not needed in the game
     cmp byte [escflag], 0            ; did the int 9 handler see ESC?
     je gfnoesc
     call escscreen
@@ -140,19 +159,31 @@ gfnoesc:
     call spawncactus                 ; maybe start a new obstacle (random)
     call movecacti                   ; move, draw, collisions, score
     cmp byte [cactnear], 0           ; an obstacle touched the dino's area?
-    je gfdone
+    je gfscene
     mov byte [blitopq], 0            ; then draw the dino again on top
     call dinoblit
+gfscene:
+    cmp byte [crashed], 0
+    jne gfdone
+    call updatescene
 gfdone:
     ret                              ; (clouds are moved by the timer interrupt)
 
-; the run starts slowly, after 'rampcnt' frames the road speed is 4
 speedramp:
     cmp word [rampcnt], 0
-    je srdone
+    je srscore
     dec word [rampcnt]
     jnz srdone
-    mov word [roadspeed], 4
+srscore:
+    mov ax, 4
+    cmp word [score], 10
+    jb srapply
+    add ax, 2
+    cmp word [score], 20
+    jb srapply
+    add ax, 2
+srapply:
+    mov [roadspeed], ax
 srdone:
     ret
 
@@ -181,27 +212,14 @@ mdlegs:
 mddone:
     ret
 
-; the dino hit something: low sound and the picture stays about a second
-crashpause:
-    mov ax, 9000                     ; about 130 Hz
-    mov cx, 15
-    call beep
-    mov cx, 40
-crwait:
-    call waitframe
-    call beeptick
-    loop crwait
-    ret
-
 ; text mode and back to DOS
 exitgame:
     call speakeroff
-    mov ax, 0x0003
-    int 0x10
+    call inittext
     mov ax, 0x4C00
     int 0x21
 
-;keyboard handler (int 9), chained to the BIOS handler like example 9.4 of the book
+;keyboard handler (int 9)
 ;space or up arrow = jump, down arrow = duck while held, ESC = exit question
 ;press code has bit 7 clear, release code has bit 7 set
 kbisr:
@@ -215,6 +233,10 @@ kbisr:
     je kbduck
     cmp al, 0xD0                     ; down arrow released?
     je kbunduck
+    cmp al, 0x32
+    je kbmusic
+    cmp al, 0xB2
+    je kbmusicup
     cmp al, 0x01                     ; ESC pressed?
     jne kbend
     mov byte [cs:escflag], 1
@@ -225,25 +247,55 @@ kbduck:
 kbunduck:
     mov byte [cs:duckkey], 0
     jmp kbend
+kbmusic:
+    cmp byte [cs:musickey], 0
+    jne kbend
+    mov byte [cs:musickey], 1
+    cmp byte [cs:paused], 0
+    jne kbend
+    xor byte [cs:musicmuted], 1
+    cmp word [cs:beepleft], 0
+    jne kbend
+    call musicrender
+    jmp kbend
+kbmusicup:
+    mov byte [cs:musickey], 0
+    jmp kbend
 kbjump:
     cmp byte [cs:jumping], 0         ; already in the air? ignore
     jne kbend
     mov byte [cs:jumping], 1
 kbend:
+    in al, 0x61
+    mov ah, al
+    or al, 0x80
+    out 0x61, al
+    mov al, ah
+    out 0x61, al
+    mov al, 0x20
+    out 0x20, al
     pop ax
-    jmp far [cs:oldint9]             ; the old handler does the rest (EOI too)
+    iret
 
 ;timer handler (int 8), comes about 18 times a second (book example 9.7)
 ;every 'cloudrate' ticks it moves the clouds itself, so they have their own speed
 timerisr:
     push ax
+    cmp byte [cs:paused], 0
+    jne tmend
+    cmp byte [cs:cheerticks], 0
+    je tmcloud
+    dec byte [cs:cheerticks]
+tmcloud:
     mov ax, [cs:cloudtick]
     inc ax
     mov [cs:cloudtick], ax
     cmp ax, [cs:cloudrate]
-    jb tmend
+    jb tmmusic
     mov word [cs:cloudtick], 0
     call scrollclouds                ; clouds move inside the timer interrupt
+tmmusic:
+    call musictick
 tmend:
     pop ax
     jmp far [cs:oldint8]
@@ -292,35 +344,20 @@ unhook:
     sti
     mov byte [hooked], 0
     mov byte [duckkey], 0
+    mov byte [musickey], 0
     mov ax, 0xA000
     mov es, ax
 uhdone:
     ret
 
-; ================= GAME SETUP =================
-
-; palette fades: 16 steps to black / back to the normal colours in palbuf
-fadeout:
-    push bx
-    push cx
-    mov bl, 16
-fo1:
-    call fadeto
-    mov cx, 2
-    call delayf
-    dec bl
-    jns fo1
-    pop cx
-    pop bx
-    ret
-
+; GAME SETUP
 fadein:
     push bx
     push cx
     mov bl, 0
 fi1:
     call fadeto
-    mov cx, 2
+    mov cx, 1
     call delayf
     inc bl
     cmp bl, 16
@@ -333,13 +370,23 @@ fi1:
 resetstate:
     xor ax, ax
     mov [score], ax
+    mov [scenescore], ax
     mov [jumpstep], ax
-    mov [jumpoff], ax
     mov [legtick], ax
     mov [beepleft], ax
+    mov [musicindex], ax
+    mov [musicpitch], ax
+    mov [musicleft], al
+    mov [musickey], al
+    mov [musicmuted], al
+    mov [scorechime], al
+    mov [paused], al
     mov [roadpos], ax
     mov [legframe], al
-    mov [gameover], al
+    mov [crashed], al
+    mov [night], al
+    mov [cheerticks], al
+    mov [cheervisible], al
     mov [escflag], al
     mov [jumping], al
     mov [ducking], al
@@ -355,6 +402,7 @@ resetstate:
     mov word [rampcnt], 45           ; ... and runs at full speed after 45 frames
     mov word [nextgap], 400
     mov word [dinoy], 132
+    mov word [dinox], 30
     ret
 
 ; the whole game screen: sky, road, clouds, dino and the score line
@@ -363,7 +411,7 @@ buildgame:
     CLOUD 20,  25, 5, 8              ; x, y, size, colour: pink, medium
     CLOUD 130, 46, 3, 8              ; pink, small
     CLOUD 220, 22, 6, 9              ; yellow, big
-    CLOUD 60,  78, 4, 9              ; yellow, small
+    CLOUD 60,  62, 4, 9              ; yellow, small
     call capdinos                    ; draws the dino and keeps a fast copy of every pose
     call drawhud
     ret
@@ -531,32 +579,80 @@ dnloop:
     pop bp
     ret 6
 
-; score = number of obstacles the dino got past (called when one leaves the screen)
-; every 10 points: a short beep and the game gets faster (up to 8 pixels a frame)
 addpoint:
-    push ax
-    push bx
-    push cx
-    push dx
+    cmp word [score], 0xFFFF
+    je apdone
     inc word [score]
     call drawscore
+    push ax
+    push cx
+    mov ax, 2275
+    mov cx, 2
+    call beep
+    mov byte [scorechime], 1
+    pop cx
+    pop ax
+apdone:
+    ret
+
+updatescene:
     mov ax, [score]
+    cmp ax, [scenescore]
+    je uscheckcheer
+    mov [scenescore], ax
     xor dx, dx
     mov bx, 10
-    div bx                           ; dx = score mod 10
-    cmp dx, 0
-    jne apdone
-    mov ax, 1193                     ; 1000 Hz
-    mov cx, 6
-    call beep
-    cmp word [roadspeed], 8
-    jae apdone
-    add word [roadspeed], 2          ; stays even (the cactus code needs that)
-apdone:
+    div bx
+    and al, 1
+    cmp al, [night]
+    je uscheer
+    mov [night], al
+    push dx
+    test al, al
+    jz usday
+    call setnight
+    jmp ussavepal
+usday:
+    call setpal
+ussavepal:
+    call readpal
     pop dx
-    pop cx
-    pop bx
-    pop ax
+uscheer:
+    test dx, dx
+    jz showcheer
+    cmp dx, 5
+    je showcheer
+uscheckcheer:
+    cmp byte [cheerticks], 0
+    je clearcheer
+    ret
+
+showcheer:
+    call clearcheer
+    call random
+    mov al, ah
+    and ax, 3
+    mov bx, ax
+    shl bx, 1
+    mov si, [cheertexts+bx]
+    mov dx, 0x0101
+    call setcursor
+    call printstr
+    mov byte [cheervisible], 1
+    mov byte [cheerticks], 36
+    ret
+
+clearcheer:
+    cmp byte [cheervisible], 0
+    je ccdone
+    mov byte [cheervisible], 0
+    mov byte [cheerticks], 0
+    mov ax, 8
+    mov bx, 8
+    mov cx, 128
+    mov dx, 8
+    call skyfill
+ccdone:
     ret
 
 ; new record? keep it and write it to the file
@@ -603,10 +699,10 @@ savehi:
 shdone:
     ret
 
-; ================= SOUND (PC speaker = PIT channel 2) =================
-
+; SOUND (PC speaker = PIT channel 2)
 ; AX = PIT divisor (1193180 / frequency), CX = how many frames it plays
 beep:
+    mov byte [scorechime], 0
     mov [beepleft], cx
 ; AX = divisor, plays until speakeroff
 tone:
@@ -622,15 +718,75 @@ tone:
     out 0x61, al
     ret
 
-; called once a frame, stops the sound when its frames are over
 beeptick:
     cmp word [beepleft], 0
     je btdone
     dec word [beepleft]
     jnz btdone
-    call speakeroff
+    cmp byte [scorechime], 0
+    je btresume
+    push ax
+    push cx
+    mov ax, 1703
+    mov cx, 2
+    call beep
+    pop cx
+    pop ax
+    ret
+btresume:
+    pushf
+    cli
+    call musicrender
+    popf
 btdone:
     ret
+
+musictick:
+    cmp byte [cs:paused], 0
+    jne mtdone
+    cmp byte [cs:crashed], 0
+    jne mtdone
+    cmp byte [cs:musicleft], 0
+    je mtnext
+    dec byte [cs:musicleft]
+    jnz mtdone
+mtnext:
+    push bx
+    mov bx, [cs:musicindex]
+    mov ax, [cs:melody+bx]
+    mov [cs:musicpitch], ax
+    mov al, [cs:melody+bx+2]
+    mov [cs:musicleft], al
+    add bx, 3
+    cmp bx, melodyend-melody
+    jb mtstore
+    xor bx, bx
+mtstore:
+    mov [cs:musicindex], bx
+    pop bx
+    cmp word [cs:beepleft], 0
+    jne mtdone
+    call musicrender
+mtdone:
+    ret
+
+musicrender:
+    cmp byte [cs:hooked], 0
+    je speakeroff
+    cmp byte [cs:crashed], 0
+    jne speakeroff
+    cmp byte [cs:musicmuted], 0
+    jne speakeroff
+    push ax
+    mov ax, [cs:musicpitch]
+    test ax, ax
+    jz mrrest
+    call tone
+    pop ax
+    ret
+mrrest:
+    pop ax
+    jmp speakeroff
 
 speakeroff:
     push ax
@@ -640,117 +796,299 @@ speakeroff:
     pop ax
     ret
 
-; ================= STORY: THE BIG DINO =================
-; 1. the little dino stands still, facing right
-; 2. it looks back to the left (mirrored picture)
-; 3. a big long-neck dino pushes its head in from the left edge, with a low growl
-; 4. the little dino's eyes go wide, a "!" pops up, the big dino roars
-; 5. the little dino jumps, turns to the right in the air and lands
-; 6. the big head is left behind (slides back out), then the game starts running
-
-chase:
-    mov cx, 30
-    call delayf                      ; 1. standing still
-
-    mov byte [facing], 1             ; 2. look left
-    call clearbox
-    call drawdino
+openingscene:
+    mov si, titletxt
+    mov dx, 0x0001
+    call setcursor
+    call printstr
+    mov si, sleeptxt
+    call openingcaption
     mov cx, 20
     call delayf
-
-    mov word [bigx], -44             ; 3. the big head comes in, 2 pixels a frame
-    mov ax, 12000                    ; low growl, about 100 Hz
-    call tone
-chin:
+    mov word [bigx], -44
+    mov word [bigy], 90
+.arrive:
     call waitframe
-    call drawbig
+    call drawangry
+    cmp word [bigx], 18
+    je .ready
     add word [bigx], 2
-    cmp word [bigx], 12
-    jle chin
-    call speakeroff
+    jmp .arrive
+.ready:
+    ret
 
-    mov byte [blitopq], 1            ; 4. scared pose (facing left, eyes wide)
+openingcaption:
+    call erasecaption
+    mov dx, 0x0101
+    call setcursor
+    jmp printstr
+
+erasecaption:
+    mov ax, 8
+    mov bx, 8
+    mov cx, 176
+    mov dx, 8
+    jmp skyfill
+
+wakeguardian:
+    mov si, riledtxt
+    call openingcaption
+    mov byte [facing], 1
+    mov byte [blitopq], 1
     call dinoblit
-    RECT 36, 110, 10, 18, 15         ; white bubble
-    RECT 40, 128, 2,  3,  15         ; little tail down to the dino
-    RECT 40, 113, 2,  8,  12         ; red "!"
-    RECT 40, 123, 2,  2,  12
-    mov ax, 8000                     ; roar, about 150 Hz
-    mov cx, 25
+    RECT 39, 121, 9, 10, 15
+    RECT 43, 122, 2, 5, 12
+    RECT 43, 128, 2, 2, 12
+    mov ax, 8000
+    mov cx, 16
     call beep
-    mov cx, 25
+    mov cx, 24
 chroar:
     call waitframe
     call beeptick
     loop chroar
-    mov ax, 36                       ; bubble away
-    mov bx, 110
-    mov cx, 10
-    mov dx, 21
+    mov ax, 39
+    mov bx, 121
+    mov cx, 9
+    mov dx, 10
     call skyfill
-
-    mov byte [jumping], 1            ; 5. jump ...
-    mov word [jumpstep], 0
-chjump:
-    call waitframe
-    call beeptick
-    cmp word [jumpstep], 8           ; ... top of the jump: turn to the right
-    jne chnoturn
+    call startledhop
+    mov si, runtxt
+    call openingcaption
     mov byte [facing], 0
-chnoturn:
-    call updatejump                  ; draws the pose that matches 'facing'
-    cmp byte [jumping], 0
-    jne chjump
-    call speakeroff
-
-chout:                               ; 6. the big head slides back out
+    mov byte [leadleft], 20
+chlead:
     call waitframe
-    sub word [bigx], 6
-    call drawbig
-    cmp word [bigx], -44
-    jg chout
-    xor ax, ax
-    mov bx, 50
-    mov cx, 58
-    mov dx, 34
-    call skyfill
+    call scrollroad
+    test byte [leadleft], 1
+    jnz chadvance
+    xor byte [legframe], 1
+    call dinoblit
+chadvance:
+    test byte [leadleft], 3
+    jnz chleadtick
+    add word [bigx], 3
+    add word [bigy], 2
+    call drawangry
+chleadtick:
+    dec byte [leadleft]
+    jnz chlead
     ret
 
-; draws the big dino at x = [bigx]: the neck from the left edge, then the head
-; the band x 0-57, y 50-83 is pure sky, so it is simply painted over each frame
+chase:
+chout:
+    call waitframe
+    call scrollroad
+    xor byte [legframe], 1
+    call dinoblit
+    sub word [bigx], 6
+    call drawangry
+    cmp word [bigx], -44
+    jg chout
+    jmp erasecaption
+
+startledhop:
+    call clearbox
+    call saveopening
+    mov byte [blitopq], 0
+    mov si, hopheights
+    mov ax, 1900
+    mov cx, 2
+    call beep
+.frame:
+    push si
+    call restoreopening
+    pop si
+    lodsb
+    xor ah, ah
+    mov bx, 132
+    sub bx, ax
+    mov [dinoy], bx
+    cmp si, hopturn
+    jb .paint
+    mov byte [facing], 0
+.paint:
+    call dinoblit
+    mov cx, 2
+.hang:
+    call waitframe
+    call beeptick
+    loop .hang
+    cmp si, hopend
+    jb .frame
+    mov byte [blitopq], 1
+    ret
+
+drawangry:
+    call drawbig
+    cmp word [bigx], -16
+    jl .done
+    mov ax, [bigx]
+    add ax, 23
+    mov bx, [bigy]
+    add bx, 9
+    RECT ax, bx, 2, 3, 12
+    sub ax, 3
+    sub bx, 2
+    RECT ax, bx, 5, 2, 0
+.done:
+    ret
+
 drawbig:
-    xor ax, ax                       ; wipe the old picture
-    mov bx, 50
-    mov cx, 58
-    mov dx, 34
+    xor ax, ax
+    mov bx, 86
+    mov cx, 84
+    mov dx, 46
     call skyfill
+paintbig:
     mov cx, [bigx]                   ; neck width = head x + 2
     add cx, 2
     cmp cx, 0
     jle dbghead                      ; head still off the screen: no neck yet
     xor ax, ax
-    mov bx, 62
+    mov bx, [bigy]
+    add bx, 10
     mov dx, 1
     mov si, 0
     call fillrect                    ; black top line of the neck
-    mov bx, 77
+    add bx, 15
     call fillrect                    ; black bottom line
-    mov bx, 63
+    sub bx, 14
     mov dx, 14
     mov si, 21
     call fillrect                    ; thick dark neck
-    mov bx, 72
+    add bx, 9
     mov dx, 3
     mov si, 20
     call fillrect                    ; lighter belly stripe along the neck
 dbghead:
     mov di, bighead
     mov ax, [bigx]
-    mov bx, 52
+    mov bx, [bigy]
     mov word [bmpcols], 22
     mov word [bmprows], 15
     mov byte [bmpopaque], 0
     call drawbmp                     ; drawbmp skips the part left of x = 0
+    ret
+
+caughtscene:
+    call clearcheer
+    mov si, stumbledtxt
+    call openingcaption
+    mov cx, 12
+    call delayf
+    mov ax, [dinoy]
+    add ax, 4
+    mov [bigy], ax
+    mov ax, [dinoy]
+    mov bx, 320
+    mul bx
+    mov [catchrow], ax
+    call savecatch
+    mov word [bigx], -44
+    mov ax, 12000
+    call tone
+catchapproach:
+    call waitframe
+    call restorecatch
+    call paintbig
+    add word [bigx], 4
+    cmp word [bigx], 36
+    jl catchapproach
+catchimpact:
+    call waitframe
+    call restorecatch
+    call clearbox
+    call redrawobstacles
+    call paintbig
+    mov si, impacttxt
+    call openingcaption
+    mov bl, 8
+    call fadeto
+    mov ax, 4800
+    mov cx, 6
+    call beep
+    mov cx, 6
+catchflash:
+    call waitframe
+    call beeptick
+    loop catchflash
+    mov bl, 16
+    call fadeto
+    mov cx, 24
+    call delayf
+    ret
+
+savecatch:
+    mov si, [catchrow]
+    mov di, savebuf
+    mov bx, 320-catchWidth
+    xor dx, dx
+    mov ax, catchHeight
+    mov cx, catchWidth/2
+    jmp savescreenrows
+
+saveopening:
+    mov si, openingY*320
+    mov di, briefbuf
+    mov bx, 320-openingWidth
+    xor dx, dx
+    mov ax, openingHeight
+    mov cx, openingWidth/2
+    jmp savescreenrows
+
+savebrief:
+    mov si, briefY*320+briefX
+    mov di, briefbuf
+    mov bx, 320-briefWidth
+    xor dx, dx
+    mov ax, briefHeight
+    mov cx, briefWidth/2
+savescreenrows:
+    push ds
+    push es
+    push es
+    pop ds
+    push cs
+    pop es
+    call copyrows
+    pop es
+    pop ds
+    ret
+
+restorecatch:
+    mov si, savebuf
+    mov di, [catchrow]
+    xor bx, bx
+    mov dx, 320-catchWidth
+    mov ax, catchHeight
+    mov cx, catchWidth/2
+    jmp copyrows
+
+restoreopening:
+    mov si, briefbuf
+    mov di, openingY*320
+    xor bx, bx
+    mov dx, 320-openingWidth
+    mov ax, openingHeight
+    mov cx, openingWidth/2
+    jmp copyrows
+
+restorebrief:
+    mov si, briefbuf
+    mov di, briefY*320+briefX
+    xor bx, bx
+    mov dx, 320-briefWidth
+    mov ax, briefHeight
+    mov cx, briefWidth/2
+copyrows:
+    push cx
+    rep movsw
+    pop cx
+    add si, bx
+    add di, dx
+    dec ax
+    jnz copyrows
     ret
 
 ; makes mirrored copies of the dino body and legs (each row read backwards)
@@ -770,14 +1108,14 @@ fliprows:
 frrow:
     push cx
     mov cx, 21
-    add si, 20                       ; last character of the row
+    add si, 20
 frcol:
     mov al, [si]
     mov [di], al
     dec si                           ; source goes right to left
     inc di                           ; destination goes left to right
     loop frcol
-    add si, 22                       ; si is 1 before the row now: jump to the next row
+    add si, 22
     pop cx
     loop frrow
     ret
@@ -788,10 +1126,6 @@ wideeyes:
     RECT 44, 139, 4, 6, 15           ; white eye
     RECT 44, 141, 2, 2, 12           ; red pupil, looking left
     ret
-
-; ================= OPENING ANIMATION (like the reference video) =================
-; 1. studio card with sparkles, 2. sky fades in, 3. ground + dino + cactus rise
-; from the bottom, 4. the title zooms in
 
 ; reads the 256 palette colours from the VGA card into palbuf (full brightness copy)
 readpal:
@@ -841,252 +1175,6 @@ ftl:
     pop ax
     ret
 
-; fills the rows 130-199 with plain sky (colour = 32 + row, the last sky colour below the horizon)
-basefill:
-    push ax
-    push bx
-    push cx
-    push di
-    mov di, 130*320
-    mov bx, 130                      ; row number
-bfrow:
-    mov ax, bx
-    add al, 32                       ; sky colour of this row
-    cmp bx, 172
-    jb bfok
-    mov al, 203                      ; below the horizon: keep the last sky colour
-bfok:
-    mov ah, al
-    mov cx, 160
-    rep stosw                        ; one row of 320 pixels
-    inc bx
-    cmp bx, 200
-    jb bfrow
-    pop di
-    pop cx
-    pop bx
-    pop ax
-    ret
-
-; moves the menu clouds (screen rows 72-95) left by 1 pixel, the left pixel comes back on the right
-scrollmenu:
-    push ax
-    push bx
-    push cx
-    push dx
-    push si
-    push di
-    push ds
-    mov ax, 0xA000                   ; DS = ES = screen
-    mov ds, ax
-    mov bx, 72*320                   ; first cloud row
-    mov dx, 24                       ; rows 72 to 95
-smrow:
-    mov al, [bx]                     ; save the leftmost pixel
-    mov si, bx
-    inc si
-    mov di, bx
-    mov cx, 319
-    rep movsb                        ; shift the row left by 1
-    mov [es:di], al                  ; old leftmost pixel goes to x = 319
-    add bx, 320
-    dec dx
-    jnz smrow
-    pop ds
-    pop di
-    pop si
-    pop dx
-    pop cx
-    pop bx
-    pop ax
-    ret
-
-; like delayf (waits CX frames) but the clouds keep moving all the time
-delaycl:
-    push cx
-dclp:
-    call waitframe
-    xor byte [cltog], 1              ; clouds move every second frame
-    jz dcskip
-    call scrollmenu
-dcskip:
-    loop dclp
-    pop cx
-    ret
-
-; waits for a key, the clouds keep moving while we wait
-waitkeycl:
-wkl:
-    mov ah, 1                        ; is a key waiting?
-    int 0x16
-    jnz wkgot
-    mov cx, 1
-    call delaycl                     ; one frame, clouds move
-    jmp wkl
-wkgot:
-    mov ah, 0                        ; take the key out of the buffer
-    int 0x16
-    ret
-
-; one frame of the rising land: AX = how many rows the land is still below its place
-; no second buffer: ES is moved down, so the normal drawing routines paint lower on the screen
-drawrise:
-    push ax
-    push bx
-    push cx
-    push dx
-    push si
-    push di
-    push bp
-    mov bp, ax
-    call waitframe                   ; start right after the retrace (less flicker)
-    call basefill                    ; wipe the old land (plain sky, rows 130-199)
-    mov ax, bp                       ; 1 row = 320 bytes = 20 paragraphs
-    mov bx, 20
-    mul bx
-    add ax, 0xA000
-    mov es, ax                       ; everything drawn now lands bp rows lower
-    call drawground
-    xor ax, ax
-drroad:
-    call roadcol                     ; road texture, column by column
-    inc ax
-    cmp ax, 320
-    jb drroad
-    call drawdino                    ; the standing dino
-    call drawcactus                  ; the cactus
-    mov ax, 0xA000                   ; ES back to the real screen
-    mov es, ax
-    pop bp
-    pop di
-    pop si
-    pop dx
-    pop cx
-    pop bx
-    pop ax
-    ret
-
-; the whole opening, the palette is black (level 0) while things are drawn
-opening:
-    call readpal                     ; keep the normal colours so we can fade them
-    mov bl, 0
-    call fadeto                      ; everything black
-
-    ; ---- part 1: studio card on a black screen ----
-    mov ax, 0
-    mov bx, 0
-    mov cx, 320
-    mov dx, 200
-    mov si, 0
-    call fillrect                    ; clear the screen
-    mov word [gscale], 1
-    mov word [gcol], 7               ; grey
-    mov si, cardtxt
-    mov bx, 84
-    call drawcentered                ; small grey line
-    mov word [gscale], 2
-    mov word [gcol], 15              ; white
-    mov si, namestxt
-    mov bx, 96
-    call drawcentered                ; the two roll numbers, bigger
-    mov bl, 0
-fin1:                                ; fade in, 17 steps
-    call fadeto
-    mov cx, 2
-    call delayf
-    inc bl
-    cmp bl, 16
-    jbe fin1
-    mov bp, 2                        ; sparkles blink 2 times (set A, then set B)
-twloop:
-    SPARK 90,  90,  15
-    SPARK 250, 100, 15
-    SPARK 160, 122, 15
-    mov cx, 10
-    call delayf
-    SPARK 90,  90,  0                ; erase set A
-    SPARK 250, 100, 0
-    SPARK 160, 122, 0
-    SPARK 104, 112, 15
-    SPARK 214, 84,  15
-    SPARK 130, 78,  15
-    mov cx, 10
-    call delayf
-    SPARK 104, 112, 0                ; erase set B
-    SPARK 214, 84,  0
-    SPARK 130, 78,  0
-    dec bp
-    jnz twloop
-    mov bl, 16
-fout1:                               ; fade out
-    call fadeto
-    mov cx, 2
-    call delayf
-    dec bl
-    jns fout1
-
-    ; ---- part 2: sky and clouds, the clouds start to move ----
-    call drawsky                     ; sky rows 0-171
-    call basefill                    ; plain sky rows 130-199 (the land is not there yet)
-    CLOUD 6,   74, 5, 8              ; pink   (the menu clouds move in rows 72-95)
-    CLOUD 262, 80, 5, 9              ; yellow
-    mov bl, 0
-fin2:                                ; sky fades in (like the video)
-    call fadeto
-    mov cx, 2
-    call delaycl
-    inc bl
-    cmp bl, 16
-    jbe fin2
-    mov cx, 200                      ; clouds drift for a long time (about 6 seconds)
-    call delaycl
-
-    ; ---- part 3: the land, the dino and the cactus rise from the bottom ----
-    xor bp, bp                       ; bp = position in the riseoff table
-rise:
-    mov ax, [riseoff+bp]
-    call drawrise
-    mov cx, 2
-    call delaycl
-    add bp, 2
-    cmp bp, 26                       ; 13 steps
-    jb rise
-    mov cx, 15
-    call delaycl
-
-    ; ---- part 4: the title zooms in (size 2 -> 6) ----
-    mov word [gscale], 2
-zoom:
-    mov ax, 0                        ; erase the old title
-    mov bx, 8
-    mov cx, 320
-    mov dx, 56
-    call skyfill
-    mov ax, 47                       ; title width = 47 * size
-    mul word [gscale]
-    shr ax, 1
-    mov bx, 160
-    sub bx, ax                       ; x = 160 - width / 2 (centred)
-    push bx
-    mov ax, 7                        ; title height = 7 * size
-    mul word [gscale]
-    shr ax, 1
-    mov bx, 35
-    sub bx, ax                       ; y = 35 - height / 2
-    pop ax                           ; ax = x, bx = y
-    mov di, titletxt
-    call drawtitle
-    mov cx, 4
-    call delaycl
-    inc word [gscale]
-    cmp word [gscale], 6
-    jbe zoom
-    mov cx, 10
-    call delaycl
-    ret
-
-; ================= MESSAGE BUBBLE (main screen) =================
-
 ; waits CX frames (about 35 frames = 1 second), CX must not be 0
 delayf:
     push cx
@@ -1094,170 +1182,6 @@ delayloop:
     call waitframe
     loop delayloop
     pop cx
-    ret
-
-; pop-up message box that grows in 4 steps (like a speech bubble popping)
-; AX = centre x, BX = centre y, CX = half width, DX = half height (final size)
-popbox:
-    push ax
-    push bx
-    push cx
-    push dx
-    push si
-    push bp
-    mov [popcx], ax                  ; remember the numbers
-    mov [popcy], bx
-    mov [popw], cx
-    mov [poph], dx
-    mov bp, 1                        ; step 1..4
-pbstep:
-    mov ax, [popw]
-    mul bp
-    shr ax, 2                        ; half width = popw * step / 4
-    mov cx, ax
-    mov ax, [poph]
-    mul bp
-    shr ax, 2                        ; half height = poph * step / 4
-    mov dx, ax
-    mov ax, [popcx]
-    sub ax, cx                       ; x = centre - half width
-    mov bx, [popcy]
-    sub bx, dx                       ; y = centre - half height
-    shl cx, 1                        ; width  = 2 * half width
-    shl dx, 1                        ; height = 2 * half height
-    mov si, 18                       ; box green
-    call fillrect
-    mov cx, 3                        ; short wait between the steps
-    call delaycl
-    inc bp
-    cmp bp, 4
-    jbe pbstep
-    pop bp
-    pop si
-    pop dx
-    pop cx
-    pop bx
-    pop ax
-    ret
-
-; message bubble on the main screen: "HELP ME FIND MY HOME" above the standing dino
-helpbubble:
-    push ax
-    push bx
-    push cx
-    push dx
-    push si
-    mov cx, 12                       ; short wait before the message
-    call delaycl
-    mov ax, 160                      ; bubble centre x
-    mov bx, 108                      ; bubble centre y
-    mov cx, 85                       ; half width  -> 170 wide
-    mov dx, 12                       ; half height -> 24 high
-    call popbox                      ; grows in 4 steps
-    RECT 80, 120, 12, 3, 18          ; little tail pointing at the dino
-    RECT 76, 123, 8,  3, 18
-    RECT 72, 126, 5,  3, 18
-    mov word [gscale], 2             ; text size
-    mov word [gcol], 15              ; white
-    mov si, msg1
-    mov bx, 103                      ; text y
-    call drawcentered
-    pop si
-    pop dx
-    pop cx
-    pop bx
-    pop ax
-    ret
-
-; small text: draws the 0 ended string at SI with the 3x5 font (sfglyphs)
-; AX=x BX=y, colour in gcol, size in gscale, letters are always capitals
-drawtext:
-    push ax
-    push bx
-    push cx
-    push dx
-    push si
-    push di
-    mov [tx], ax
-    mov [ty], bx
-    mov word [gcols], 3
-    mov word [grows], 5
-dtloop:
-    mov al, [si]
-    cmp al, 0
-    je dtdone
-    cmp al, 'a'
-    jb dtup
-    cmp al, 'z'
-    ja dtup
-    sub al, 32                       ; small letter -> capital
-dtup:
-    cmp al, ' '
-    je dtnext
-    mov bx, sfchars
-    xor cx, cx
-dtfind:
-    cmp byte [bx], 0                 ; not in the table: skip
-    je dtnext
-    cmp [bx], al
-    je dtfound
-    inc bx
-    inc cx
-    jmp dtfind
-dtfound:
-    mov ax, cx
-    mov dl, 15                       ; 15 bytes per glyph
-    mul dl
-    add ax, sfglyphs
-    push si
-    mov si, ax
-    mov ax, [tx]
-    mov bx, [ty]
-    call drawglyph
-    pop si
-dtnext:
-    mov ax, [gscale]
-    shl ax, 2                        ; glyph 3 squares + 1 gap
-    add [tx], ax
-    inc si
-    jmp dtloop
-dtdone:
-    pop di
-    pop si
-    pop dx
-    pop cx
-    pop bx
-    pop ax
-    ret
-
-; same as drawtext but centred on the screen, SI=string BX=y
-drawcentered:
-    push ax
-    push cx
-    push dx
-    push di
-    mov di, si
-    xor cx, cx
-dcl:
-    cmp byte [di], 0
-    je dcd
-    inc di
-    inc cx
-    jmp dcl
-dcd:
-    shl cx, 2                        ; 4 squares per letter
-    dec cx                           ; no gap after the last one
-    mov ax, [gscale]
-    mul cx                           ; ax = width in pixels
-    mov cx, 320
-    sub cx, ax
-    shr cx, 1
-    mov ax, cx                       ; ax = x
-    call drawtext
-    pop di
-    pop dx
-    pop cx
-    pop ax
     ret
 
 ; throws away every key waiting in the BIOS buffer
@@ -1269,6 +1193,82 @@ flushkeys:
     int 0x16
     jmp flushkeys
 fkdone:
+    ret
+
+inittext:
+    mov ax, 0x0003
+    int 0x10
+    ret
+
+initpausebuf:
+    mov ax, [pspEndSegment]
+    mov bx, cs
+    sub ax, bx
+    jc ipbdone
+    cmp ax, pauseBufferOffset + pauseBufferParagraphs
+    jb ipbdone
+    add bx, pauseBufferOffset
+    mov [pausebufseg], bx
+ipbdone:
+    ret
+
+waitfreshkey:
+    call flushkeys
+    xor ah, ah
+    int 0x16
+    ret
+
+drawcard:
+    call inittext
+    mov ax, 0x0100
+    mov cx, 0x2000
+    int 0x10
+    mov ax, 0xB800
+    mov es, ax
+    cld
+    PANEL 0x08, 0, 0, 80, 25
+    PANEL 0x03, 2, 10, 60, 20
+    PANEL 0x17, 3, 11, 58, 18
+    PANEL 0x3F, 4, 12, 56, 1
+    mov ax, 0x03CD
+    mov di, 2*160+10*2
+    mov cx, 60
+    mov dx, 1
+    call cardfill
+    mov di, 21*160+10*2
+    mov cx, 60
+    mov dx, 1
+    jmp cardfill
+
+cardfill:
+    push cx
+    push di
+    rep stosw
+    pop di
+    pop cx
+    add di, 160
+    dec dx
+    jnz cardfill
+    ret
+
+cardline:
+    xor ax, ax
+    mov al, dh
+    mov cl, 160
+    mul cl
+    mov di, ax
+    xor ax, ax
+    mov al, dl
+    shl ax, 1
+    add di, ax
+    mov ah, bl
+.next:
+    lodsb
+    test al, al
+    jz .done
+    stosw
+    jmp .next
+.done:
     ret
 
 ; DH=row DL=column (text rows are 8 pixels high)
@@ -1325,10 +1325,55 @@ restorebar:
     rep movsw
     ret
 
+savegame:
+    push ds
+    push es
+    mov ax, 0xA000
+    mov ds, ax
+    mov es, [cs:pausebufseg]
+    call copygame
+    pop es
+    pop ds
+    ret
+
+restoregame:
+    call initvideo
+    mov bl, 16
+    call fadeto
+    push ds
+    mov ds, [pausebufseg]
+    call copygame
+    pop ds
+    ret
+
+copygame:
+    xor si, si
+    xor di, di
+    mov cx, 32000
+    rep movsw
+    ret
+
 ; ESC was pressed: ask, Y = leave, anything else = continue
 escscreen:
     mov byte [escflag], 0
+    mov byte [paused], 1
+    mov word [beepleft], 0
+    mov byte [scorechime], 0
+    call unhook
     call speakeroff
+    cmp word [pausebufseg], 0
+    je escbar
+    call savegame
+    call drawcard
+    CARD pausedtxt, 4, 13, 0x3F
+    CARD esctxt1, 8, 13, 0x1F
+    PANEL 0x4F, 11, 13, 24, 1
+    CARD youttxt, 11, 15, 0x4F
+    PANEL 0x2F, 11, 43, 23, 1
+    CARD nbacktxt, 11, 45, 0x2F
+    CARD anybacktxt, 14, 13, 0x17
+    jmp escanswer
+escbar:
     call savebar
     call drawbox
     mov dh, 12
@@ -1341,80 +1386,65 @@ escscreen:
     call setcursor
     mov si, esctxt2
     call printstr
-    call flushkeys
-    mov ah, 0                        ; wait for a key (software interrupt)
-    int 0x16
+escanswer:
+    call waitfreshkey
     cmp al, 'Y'
     je escyes
     cmp al, 'y'
     je escyes
+    cmp word [pausebufseg], 0
+    je escstrip
+    call restoregame
+    jmp escjump
+escstrip:
     call restorebar
+escjump:
     cmp word [jumpstep], 0           ; a key pressed here must not start a jump
     jne escout
     mov byte [jumping], 0
 escout:
     mov byte [escflag], 0            ; ESC used as the answer must not ask again
+    mov byte [paused], 0
+    call hook
     ret
 escyes:
     mov byte [quitreq], 1            ; playgame stops, the end screen shows the score
     ret
 
-; end screen (after a crash or ESC + Y): big title and the score, any key = exit
 endscreen:
-    call checkhi                     ; a new record goes into the file
-    call setpal                      ; same sunset colours as the game
-    mov word [dinoy], 132
-    mov byte [legframe], 0
-    mov byte [ducking], 0
-    call drawscene
-    CLOUD 8,   84, 5, 8              ; pink
-    CLOUD 262, 70, 4, 9              ; yellow
-    call drawdino
-    call drawcactus
-    mov word [gscale], 5
-    mov di, overtxt
-    mov ax, 27
-    mov bx, 18
-    call drawtitle
-    mov byte [txtcol], 9
-    mov dh, 8
-    mov dl, 15
-    call setcursor
-    mov si, yourtxt
-    call printstr
-    push word [score]                ; score -> 5 digits in numbuf
+    call checkhi
+    call drawcard
+    mov si, overtxt
+    cmp byte [quitreq], 0
+    je esheading
+    mov si, quittxt
+esheading:
+    mov dx, 0x040D
+    mov bl, 0x3F
+    call cardline
+    cmp byte [crashed], 0
+    je esscore
+    CARD caughttxt, 7, 13, 0x1F
+esscore:
+    CARD yourtxt, 10, 13, 0x1B
+    push word [score]
     call todigits
-    mov word [gscale], 4
-    mov word [gcol], 17              ; shadow
-    mov ax, 126
-    mov bx, 84
-    call bigscore
-    mov word [gcol], 16              ; gold
-    mov ax, 122
-    mov bx, 80
-    call bigscore
+    mov di, 10*160+29*2
+    mov si, numbuf
+    mov cx, 5
+esdigit:
+    lodsb
+    add al, '0'
+    mov ah, 0x1F
+    stosw
+    loop esdigit
     cmp byte [newrec], 0
     je esnonew
-    mov word [gscale], 2
-    mov word [gcol], 15
-    mov si, newtxt
-    mov bx, 108
-    call drawcentered
+    CARD newtxt, 12, 13, 0x1E
 esnonew:
-    mov ax, 100                      ; small green box, bottom middle
-    mov bx, 188
-    mov cx, 120
-    mov dx, 11
-    mov si, 18
-    call fillrect
-    mov word [gscale], 1
-    mov word [gcol], 15
-    mov si, exittxt
-    mov bx, 191
-    call drawcentered
-    call flushkeys                   ; keys pressed while crashing are thrown away
-    mov ah, 0                        ; wait for any key (software interrupt)
-    int 0x16
+    PANEL 0x2F, 19, 13, 53, 1
+    CARD exittxt, 19, 29, 0x2F
+    call waitfreshkey
     ret
 
 ; one step of the jump, the height comes from jumptab
@@ -1423,22 +1453,21 @@ updatejump:
     cmp word [jumpstep], 0           ; first step: stand up and play the jump sound
     jne ujgo
     mov byte [ducking], 0
-    mov ax, 1491                     ; 800 Hz
-    mov cx, 3
+    mov ax, 1900
+    mov cx, 2
     call beep
 ujgo:
     cmp byte [duckkey], 0            ; down arrow in the air = fall faster
     je ujnofall
-    cmp word [jumpstep], 7
+    cmp word [jumpstep], 9
     jb ujnofall
-    cmp word [jumpstep], 15
+    cmp word [jumpstep], jumpfall
     jae ujnofall
-    mov word [jumpstep], 15          ; skip the floating part
+    mov word [jumpstep], jumpfall          ; skip the floating part
 ujnofall:
     mov bx, [jumpstep]
     shl bx, 1
     mov ax, [jumptab+bx]
-    mov [jumpoff], ax
     mov bx, 132
     sub bx, ax                       ; bx = new top y
     mov cx, [dinoy]                  ; cx = old top y
@@ -1465,7 +1494,7 @@ ujsame:
     mov byte [blitopq], 1            ; opaque: sky is painted too, no blinking
     call dinoblit
     inc word [jumpstep]
-    cmp word [jumpstep], 23          ; last entry of jumptab done?
+    cmp word [jumpstep], (jumpend-jumptab)/2
     jb ujout
     mov byte [jumping], 0            ; landed
     mov word [jumpstep], 0
@@ -1551,7 +1580,7 @@ setdinopal:
     out dx, al
     ret
 
-; sky, ground and the road, used by every screen
+; sky, ground and the road
 drawscene:
     call drawsky
     call drawground
@@ -1561,17 +1590,6 @@ dsroad:
     inc ax
     cmp ax, 320
     jb dsroad
-    ret
-
-; a cactus for the intro and end screens
-drawcactus:
-    mov di, cactus2
-    mov ax, 240
-    mov bx, 138
-    mov word [bmpcols], 10
-    mov word [bmprows], 17
-    mov byte [bmpopaque], 0
-    call drawbmp
     ret
 
 ; draws every pose once and copies it from the screen into its buffer
@@ -1616,8 +1634,8 @@ clearbox:
     push bx
     push cx
     push dx
-    mov ax, 30
-    mov bx, 132
+    mov ax, [dinox]
+    mov bx, [dinoy]
     mov cx, 42
     mov dx, 40
     call skyfill
@@ -1674,7 +1692,7 @@ dbpose:
     shl ax, 6
     shl bx, 8
     add ax, bx
-    add ax, 30
+    add ax, [dinox]
     mov di, ax                       ; screen offset
     mov bh, [dinoy]
     add bh, 32                       ; bh = sky colour of the first row
@@ -1749,133 +1767,27 @@ dgskip:
     pop ax
     ret
 
-; draws the 0 ended text at DI in the big letters, AX=x BX=y, gscale = size
-; letters come from the table 'letters', glyph number = place in that table
-drawword:
-    push ax
-    push bx
-    push cx
-    push dx
-    push si
-    push di
-    push bp
-    mov [wx], ax
-    mov [wy], bx
-    mov word [gcols], 5
-    mov word [grows], 7
-dwloop:
-    mov dl, [di]
-    cmp dl, 0
-    je dwdone
-    cmp dl, ' '
-    je dwnext
-    mov bx, letters
-    xor cx, cx
-dwfind:
-    cmp [bx], dl
-    je dwfound
-    inc bx
-    inc cx
-    jmp dwfind
-dwfound:
-    mov ax, cx
-    mov dl, 35                       ; 35 bytes per letter
-    mul dl
-    add ax, glyphs
-    mov si, ax
-    mov ax, [wx]
-    mov bx, [wy]
-    call drawglyph
-dwnext:
-    mov ax, [gscale]
-    mov dx, 6                        ; letter + 1 square gap
-    mul dx
-    add [wx], ax
-    inc di
-    jmp dwloop
-dwdone:
-    pop bp
-    pop di
-    pop si
-    pop dx
-    pop cx
-    pop bx
-    pop ax
-    ret
-
-; big title: dark shadow first, then the gold letters
-drawtitle:
-    push ax
-    push bx
-    mov word [gcol], 17
-    add ax, 4
-    add bx, 4
-    call drawword
-    pop bx
-    pop ax
-    mov word [gcol], 16
-    call drawword
-    ret
-
-; the 5 digits in numbuf (fill it with todigits first) in the 3x5 font, AX=x BX=y, gscale, gcol
-bigscore:
-    push ax
-    push bx
-    push cx
-    push dx
-    push si
-    push di
-    mov word [gcols], 3
-    mov word [grows], 5
-    xor di, di
-bsloop:
-    mov dl, [numbuf+di]
-    xor dh, dh
-    mov si, dx
-    shl si, 4
-    sub si, dx                       ; digit*15
-    add si, font
-    call drawglyph
-    mov cx, [gscale]
-    shl cx, 2                        ; digit 3 squares + 1 gap
-    add ax, cx
-    inc di
-    cmp di, 5
-    jb bsloop
-    pop di
-    pop si
-    pop dx
-    pop cx
-    pop bx
-    pop ax
-    ret
-
 ;palette
 setpal:
     mov word [pal1], seg1
     mov word [pal2], seg2
+    mov si, dayclouds
     jmp setpalgo
-setgreen:
-    mov word [pal1], segg1
-    mov word [pal2], segg2
+setnight:
+    mov word [pal1], night1
+    mov word [pal2], night2
+    mov si, nightclouds
 setpalgo:
     ;cloud colours: index 8 aur 9
     mov dx, 0x3C8
     mov al, 8
     out dx, al
     mov dx, 0x3C9
-    mov al, 63                       ; index 8: pink (63,30,40)
+    mov cx, 6
+palcloud:
+    lodsb
     out dx, al
-    mov al, 30
-    out dx, al
-    mov al, 40
-    out dx, al
-    mov al, 63                       ; index 9: yellow (63,55,20)
-    out dx, al
-    mov al, 55
-    out dx, al
-    mov al, 20
-    out dx, al
+    loop palcloud
 
     ;sky: index 32 se, 172 colours
     mov dx, 0x3C8
@@ -2003,7 +1915,13 @@ bmpcol:
     cmp byte [bmpdino], 0            ; drawing behind the dino?
     je bmpnodino
     call dinohit
-    jc bmpnext                       ; the dino is in front here, leave it
+    jnc bmpnodino
+    cmp byte [di], '.'
+    je bmpnext
+    cmp byte [hitcheck], 0
+    je bmpnext
+    mov byte [crashed], 1
+    jmp bmpnext
 bmpnodino:
     mov dl, [di]                     ; current character
     mov si, colmap
@@ -2255,7 +2173,7 @@ rcput:
     pop ax
     ret
 
-; moves cloud rows 20-95 left by 1 pixel with MOVSB
+; moves cloud rows 20-75 left by 1 pixel with MOVSB
 ; left pixel goes to the right side so clouds come back
 ; called from the timer interrupt, so it saves every register it uses
 scrollclouds:
@@ -2272,7 +2190,7 @@ scrollclouds:
     mov ds, ax
     mov es, ax
     mov bx, 20*320                   ; first cloud row
-    mov dx, 76                       ; rows 20 to 95
+    mov dx, 56                       ; rows 20 to 75
 scrow:
     mov al, [bx]                     ; save the leftmost pixel
     mov si, bx
@@ -2294,7 +2212,7 @@ scrow:
     pop ax
     ret
 
-;=================== RANDOM OBSTACLES ===================
+; RANDOM OBSTACLES
 ; every frame the gap to the next obstacle gets smaller by the road speed;
 ; when it reaches 0 a free slot (of 3) gets a new obstacle at x = 320:
 ;   type = random 0..3 -> 0 small cactus, 1 big cactus, 2 low fireball, 3 high fireball
@@ -2353,18 +2271,7 @@ mcactive:
     mov ax, [roadspeed]
     sub [cactx+si], ax               ; move left with the road
 
-    mov bl, [cacttype+bx]            ; look up size and bitmap of this type
-    xor bh, bh
-    shl bx, 1
-    mov ax, [cactcols+bx]
-    mov [bmpcols], ax
-    mov ax, [cactrows+bx]
-    mov [bmprows], ax
-    mov di, [cactbmp+bx]
-    mov dx, [cacty+bx]               ; dx = top y
-    mov cx, [bmpcols]
-    shl cx, 1                        ; cx = width in pixels
-    mov ax, [cactx+si]               ; ax = new x
+    call obstacleart
 
     ;fully on screen and away from the dino: just slide its pixels left
     cmp ax, 80                       ; near the dino? draw it the slow way
@@ -2401,11 +2308,22 @@ mcslow:
 
     mov bp, ax
     add bp, cx
-    cmp bp, 0                        ; fully off the left edge?
+    cmp bp, 30
     jg mcvisible
     pop bx
-    mov byte [cacton+bx], 0          ; free the slot
-    call addpoint                    ; crossed successfully: +1
+    cmp byte [cacton+bx], 1
+    jne mccleared
+    mov byte [cacton+bx], 2
+    cmp byte [cacttype+bx], 2
+    jae mccleared
+    call addpoint
+mccleared:
+    cmp bp, 0
+    jle mcremove
+    push bx
+    jmp mcvisible
+mcremove:
+    mov byte [cacton+bx], 0
     jmp mcnext
 mcvisible:
     mov bx, dx                       ; draw it, '.' painted with sky
@@ -2417,42 +2335,14 @@ mcvisible:
 
     mov bp, ax                       ; the erased strip (x + width) only reaches
     add bp, cx                       ; the dino once the cactus is past it,
-    cmp bp, 71                       ; then the dino gets redrawn
+    cmp bp, 71
     jg mcfar
     mov byte [cactnear], 1
 mcfar:
-    cmp byte [hitcheck], 0           ; collisions turned off?
+    cmp byte [crashed], 0
     je mcnohit
-    mov bp, ax
-    add bp, 2                        ; cactus left edge (inside the outline)
-    cmp bp, 66                       ; dino hitbox right edge
-    jge mcnohit
-    mov bp, ax
-    add bp, cx
-    sub bp, 2                        ; cactus right edge
-    cmp bp, 32                       ; dino hitbox left edge
-    jle mcnohit
-    ;up and down: obstacle rows dy+3 .. dy+height-3 against the dino rows
-    ;dinoy+6 (standing) or dinoy+14 (ducking) .. dinoy+34 (a little below the feet is allowed)
-    mov bp, dx
-    add bp, 3                        ; obstacle top
-    mov si, [dinoy]
-    add si, 34                       ; dino bottom
-    cmp bp, si
-    jg mcnohit                       ; obstacle is below the dino's feet
-    mov bp, [bmprows]
-    shl bp, 1
-    add bp, dx
-    sub bp, 3                        ; obstacle bottom
-    mov si, [dinoy]
-    add si, 6                        ; standing: top of the head
-    cmp byte [ducking], 0
-    je mchead
-    add si, 8                        ; ducking: the head is 8 rows lower
-mchead:
-    cmp bp, si
-    jl mcnohit                       ; obstacle is above the dino's head
-    mov byte [gameover], 1           ; boxes overlap: hit!
+    pop bx
+    ret
 mcnohit:
     pop bx
 mcnext:
@@ -2461,6 +2351,40 @@ mcnext:
     jae mcdone
     jmp mcloop
 mcdone:
+    ret
+
+obstacleart:
+    push bx
+    mov si, bx
+    shl si, 1
+    mov bl, [cacttype+bx]
+    xor bh, bh
+    shl bx, 1
+    mov cx, [cactcols+bx]
+    mov [bmpcols], cx
+    shl cx, 1
+    mov ax, [cactrows+bx]
+    mov [bmprows], ax
+    mov di, [cactbmp+bx]
+    mov dx, [cacty+bx]
+    mov ax, [cactx+si]
+    pop bx
+    ret
+
+redrawobstacles:
+    xor bx, bx
+.next:
+    cmp byte [cacton+bx], 0
+    je .skip
+    call obstacleart
+    push bx
+    mov bx, dx
+    call drawbmp
+    pop bx
+.skip:
+    inc bx
+    cmp bx, 3
+    jb .next
     ret
 
 ; slides a box of the screen left by roadspeed pixels and paints
@@ -2553,8 +2477,10 @@ wfstart:
 seg1:   db 15,4,33,  63,48,20
 seg2:   db 22,10,30,  2,1,5
 seglen  dw 0
-segg1:  db 2,14,8,  24,50,28
-segg2:  db 6,24,10,  1,6,3
+night1: db 3,5,16,  19,26,46
+night2: db 9,12,22,  2,3,9
+dayclouds:   db 63,30,40,  63,55,20
+nightclouds: db 13,17,34,  22,27,44
 pal1:   dw 0
 pal2:   dw 0
 
@@ -2803,180 +2729,98 @@ numbuf:   db 0, 0, 0, 0, 0                       ; 5 digits made by todigits
 hifile:   db 'DINOHI.DAT', 0                     ; the high score is kept in this file
 
 titletxt: db 'DINORUSH', 0
-cardtxt:  db 'A GAME BY', 0
-riseoff:  dw 60, 50, 41, 33, 26, 20, 15, 11, 7, 4, 2, 1, 0   ; how many rows the land is below its place, per step
-msg1:     db 'HELP ME FIND MY HOME', 0
 overtxt:  db 'GAME OVER', 0
-subtxt:   db 'BEYOND EXTINCTION', 0
-namestxt: db '25L-0776 & 25L-0750', 0           ; roll numbers
-peopletxt: db 'ZUNAIRA SHAKEEL & BEHZAD MIRZA', 0  ; same order as the roll numbers
-semtxt:   db 'SEMESTER 3   SECTION BCS-3C', 0
-infotxt:  db 'UP jump DOWN duck ESC exit', 0     ; 26 chars
-starttxt: db 'Press any key to start', 0         ; 22 chars
-yourtxt:  db 'YOUR SCORE', 0
+caughttxt: db 'THE PURSUER CAUGHT UP.', 0
+quittxt:  db 'RUN ENDED', 0
+subtxt:   db 'THE FERN HOLLOW', 0
+sleeptxt: db 'THE HOLLOW AT DUSK', 0
+riledtxt: db 'WHOA!', 0
+runtxt: db 'RUN!', 0
+stumbledtxt: db 'YOU STUMBLED!', 0
+impacttxt: db 'CAUGHT!', 0
+playerone: db 'ZUNAIRA SHAKEEL', 0
+rollone: db '25L-0776', 0
+playertwo: db 'BEHZAD MIRZA', 0
+rolltwo: db '25L-0750', 0
+semtxt:   db 'SEMESTER 3 / BCS-3C', 0
+briefingtxt: db 'CHASE PAUSED', 0
+jumptxt: db 'UP / SPACE  Jump', 0
+duckt: db 'DOWN        Duck', 0
+othercontrolstxt: db 'ESC Pause  M Music', 0
+starttxt: db 'ENTER Resume chase', 0
+yourtxt:  db 'CACTI CLEARED: ', 0
 exittxt:  db 'Press any key to exit', 0          ; 21 chars
 newtxt:   db 'NEW HIGH SCORE', 0
 esctxt1:  db 'Are you sure you want to exit the game?', 0
 esctxt2:  db 'Y = exit, any other key = resume', 0
+pausedtxt: db 'RUN PAUSED', 0
+youttxt: db 'Y  End the run', 0
+nbacktxt: db 'N  Keep running', 0
+anybacktxt: db 'Any other key also resumes.', 0
+cheertexts: dw hooraytxt, keepuptxt, nicejumptxt, goodruntxt
+hooraytxt:   db 'HOORAY!', 0
+keepuptxt:   db 'KEEP IT UP!', 0
+nicejumptxt: db 'NICE JUMP!', 0
+goodruntxt:  db 'GREAT RUN!', 0
 
-;small 3x5 font for the bottom text boxes, order = sfchars
-%macro G 5
-    db %1, %2, %3, %4, %5
+hopheights: db 12, 24, 34, 42, 44
+hopturn:    db 38, 28, 16, 8, 0
+hopend:
+
+jumptab:  dw 12, 22, 30, 38, 44, 48, 52, 54, 56, 56, 56, 56, 56, 56, 56, 56
+jumpfall equ ($-jumptab)/2
+          dw 54, 52, 48, 44, 38, 30, 22, 12, 0
+jumpend:
+
+%macro NOTE 2
+    dw %1
+    db %2
 %endmacro
-sfchars:  db 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-&/|', 0
-sfglyphs:
-    G '.#.','#.#','###','#.#','#.#'   ; A
-    G '##.','#.#','##.','#.#','##.'   ; B
-    G '.##','#..','#..','#..','.##'   ; C
-    G '##.','#.#','#.#','#.#','##.'   ; D
-    G '###','#..','##.','#..','###'   ; E
-    G '###','#..','##.','#..','#..'   ; F
-    G '.##','#..','#.#','#.#','.##'   ; G
-    G '#.#','#.#','###','#.#','#.#'   ; H
-    G '###','.#.','.#.','.#.','###'   ; I
-    G '..#','..#','..#','#.#','.#.'   ; J
-    G '#.#','#.#','##.','#.#','#.#'   ; K
-    G '#..','#..','#..','#..','###'   ; L
-    G '#.#','###','###','#.#','#.#'   ; M
-    G '##.','#.#','#.#','#.#','#.#'   ; N
-    G '.#.','#.#','#.#','#.#','.#.'   ; O
-    G '##.','#.#','##.','#..','#..'   ; P
-    G '.#.','#.#','#.#','##.','.##'   ; Q
-    G '##.','#.#','##.','#.#','#.#'   ; R
-    G '.##','#..','.#.','..#','##.'   ; S
-    G '###','.#.','.#.','.#.','.#.'   ; T
-    G '#.#','#.#','#.#','#.#','###'   ; U
-    G '#.#','#.#','#.#','#.#','.#.'   ; V
-    G '#.#','#.#','###','###','#.#'   ; W
-    G '#.#','#.#','.#.','#.#','#.#'   ; X
-    G '#.#','#.#','.#.','.#.','.#.'   ; Y
-    G '###','..#','.#.','#..','###'   ; Z
-    G '###','#.#','#.#','#.#','###'   ; 0
-    G '.#.','##.','.#.','.#.','###'   ; 1
-    G '###','..#','###','#..','###'   ; 2
-    G '###','..#','###','..#','###'   ; 3
-    G '#.#','#.#','###','..#','..#'   ; 4
-    G '###','#..','###','..#','###'   ; 5
-    G '###','#..','###','#.#','###'   ; 6
-    G '###','..#','..#','..#','..#'   ; 7
-    G '###','#.#','###','#.#','###'   ; 8
-    G '###','#.#','###','..#','###'   ; 9
-    G '...','...','###','...','...'   ; -
-    G '.#.','#.#','.#.','#.#','.##'   ; &
-    G '..#','..#','.#.','#..','#..'   ; /
-    G '.#.','.#.','.#.','.#.','.#.'   ; |
 
-;big letters: 5 x 7 each, in the order of the 'letters' table
-letters:  db 'DINORUSHGAMEV'
-glyphs:
-    db '####.'
-    db '#...#'
-    db '#...#'
-    db '#...#'
-    db '#...#'
-    db '#...#'
-    db '####.'   ; D
-
-    db '#####'
-    db '..#..'
-    db '..#..'
-    db '..#..'
-    db '..#..'
-    db '..#..'
-    db '#####'   ; I
-
-    db '#...#'
-    db '##..#'
-    db '#.#.#'
-    db '#.#.#'
-    db '#..##'
-    db '#...#'
-    db '#...#'   ; N
-
-    db '.###.'
-    db '#...#'
-    db '#...#'
-    db '#...#'
-    db '#...#'
-    db '#...#'
-    db '.###.'   ; O
-
-    db '####.'
-    db '#...#'
-    db '#...#'
-    db '####.'
-    db '#.#..'
-    db '#..#.'
-    db '#...#'   ; R
-
-    db '#...#'
-    db '#...#'
-    db '#...#'
-    db '#...#'
-    db '#...#'
-    db '#...#'
-    db '.###.'   ; U
-
-    db '.####'
-    db '#....'
-    db '#....'
-    db '.###.'
-    db '....#'
-    db '....#'
-    db '####.'   ; S
-
-    db '#...#'
-    db '#...#'
-    db '#...#'
-    db '#####'
-    db '#...#'
-    db '#...#'
-    db '#...#'   ; H
-
-    db '.###.'
-    db '#...#'
-    db '#....'
-    db '#.###'
-    db '#...#'
-    db '#...#'
-    db '.###.'   ; G
-
-    db '.###.'
-    db '#...#'
-    db '#...#'
-    db '#####'
-    db '#...#'
-    db '#...#'
-    db '#...#'   ; A
-
-    db '#...#'
-    db '##.##'
-    db '#.#.#'
-    db '#.#.#'
-    db '#...#'
-    db '#...#'
-    db '#...#'   ; M
-
-    db '#####'
-    db '#....'
-    db '#....'
-    db '####.'
-    db '#....'
-    db '#....'
-    db '#####'   ; E
-
-    db '#...#'
-    db '#...#'
-    db '#...#'
-    db '#...#'
-    db '#...#'
-    db '.#.#.'
-    db '..#..'   ; V
-
-; height of the dino above the ground in every frame of the jump (rises fast, stays, falls)
-jumptab:  dw 8, 16, 22, 26, 30, 32, 34, 36, 36, 36, 36, 36, 36, 36, 36
-          dw 34, 32, 30, 26, 22, 16, 8, 0
-; all heights are even: cacti sit on even rows and dinohit works in 2x2 blocks
+melody:
+    NOTE 8126, 3
+    NOTE 0, 5
+    NOTE 12176, 2
+    NOTE 0, 2
+    NOTE 8126, 2
+    NOTE 0, 2
+    NOTE 6833, 3
+    NOTE 0, 5
+    NOTE 6088, 2
+    NOTE 0, 2
+    NOTE 6833, 2
+    NOTE 0, 2
+    NOTE 8126, 3
+    NOTE 0, 5
+    NOTE 9121, 2
+    NOTE 0, 2
+    NOTE 8126, 2
+    NOTE 0, 2
+    NOTE 5424, 3
+    NOTE 0, 5
+    NOTE 6088, 2
+    NOTE 0, 6
+    NOTE 6833, 3
+    NOTE 0, 5
+    NOTE 12176, 2
+    NOTE 0, 2
+    NOTE 6833, 2
+    NOTE 0, 2
+    NOTE 6088, 3
+    NOTE 0, 5
+    NOTE 6833, 2
+    NOTE 0, 2
+    NOTE 6088, 2
+    NOTE 0, 2
+    NOTE 8126, 3
+    NOTE 0, 5
+    NOTE 9121, 2
+    NOTE 0, 2
+    NOTE 12176, 2
+    NOTE 0, 2
+    NOTE 8126, 4
+    NOTE 0, 12
+melodyend:
 
 ;game settings: change these to tune the game
 roadspeed:  dw 4                     ; road and cacti move this many pixels per frame (keep it even)
@@ -2986,20 +2830,23 @@ framewait:  dw 2                     ; screen refreshes per frame (70/2 = 35 fra
 hitcheck:   db 1                     ; 1 = collisions on, 0 = off (for testing)
 
 ;game state
-cltog:      db 0                     ; toggles every frame, menu clouds move on every 2nd one
 cloudtick:  dw 0                     ; timer ticks since clouds last moved
 quitreq:    db 0                     ; 1 = the player said Y to the exit question
 legtick:    dw 0                     ; frames since legs last swapped
 legframe:   db 0                     ; which leg frame is showing: 0 or 1
 roadpos:    dw 0                     ; how far the road has moved in total
-gameover:   db 0                     ; 1 = dino hit a cactus
+crashed:    db 0
+night:      db 0
+scenescore: dw 0
+cheerticks: db 0
+cheervisible: db 0
 cactnear:   db 0                     ; 1 = a cactus is close to the dino this frame
 seed:       dw 0                     ; random number seed
 nextgap:    dw 400                   ; pixels of road until the next cactus
 escflag:    db 0                     ; 1 = ESC was pressed
 jumping:    db 0                     ; 1 = dino is in a jump
 jumpstep:   dw 0                     ; frame number inside the jump
-jumpoff:    dw 0                     ; how many pixels the dino is above the ground
+dinox:      dw 30
 dinoy:      dw 132                   ; top y of the dino
 blitopq:    db 0                     ; 1 = dinoblit paints sky around the dino
 txtcol:     db 15                    ; colour of printed text
@@ -3013,12 +2860,23 @@ hiscore:    dw 0                     ; best score, from DINOHI.DAT
 newrec:     db 0                     ; 1 = this run beat the high score
 rampcnt:    dw 0                     ; frames until full running speed
 beepleft:   dw 0                     ; frames until the speaker goes off
+paused:     db 0
+pausebufseg: dw 0
+scorechime: db 0
+musickey:   db 0
+musicmuted: db 0
+musicindex: dw 0
+musicpitch: dw 0
+musicleft:  db 0
 facing:     db 0                     ; 1 = the dino looks to the left (story only)
 bigx:       dw 0                     ; x of the big dino's head (story only)
+bigy:       dw 0
+leadleft:   db 0
+catchrow:   dw 0
 dinopixtab: dw dinopix0, dinopix1, dinopix2, dinopix3, dinopix4
 
 ;cacti: up to 3 on screen at once
-cacton:     db 0, 0, 0               ; 1 = this slot has a cactus
+cacton:     db 0, 0, 0               ; 0 = empty, 1 = ahead, 2 = passed
 cacttype:   db 0, 0, 0               ; 0 = small, 1 = big
 cactx:      dw 0, 0, 0               ; x position (can go below 0)
 
@@ -3042,19 +2900,11 @@ gcols:      dw 0
 grows:      dw 0
 gscale:     dw 6
 gcol:       dw 16
-wx:         dw 0
-tx:         dw 0                     ; small text x
-popcx:      dw 0                     ; popbox centre x
-popcy:      dw 0                     ; popbox centre y
-popw:       dw 0                     ; popbox final half width
-poph:       dw 0                     ; popbox final half height
-ty:         dw 0                     ; small text y
-wy:         dw 0
 
 ;big buffers: uninitialised, they are not stored in the .COM file
 section .bss
 palbuf:     resb 768                 ; copy of the 256 palette colours for the fade
-savebuf:    resb 5120                ; copy of screen rows 96-111 for the ESC question
+savebuf:    resb 5120
 dinopix0:   resb 1680                ; dino pixels, running, leg frame 0 (42 x 40)
 dinopix1:   resb 1680                ; running, leg frame 1
 dinopix2:   resb 1680                ; ducking, leg frame 0
@@ -3062,3 +2912,4 @@ dinopix3:   resb 1680                ; ducking, leg frame 1
 dinopix4:   resb 1680                ; facing left, scared
 dinoflip:   resb 315                 ; mirrored dino body (21 x 15)
 legflip:    resb 105                 ; mirrored legs (21 x 5)
+briefbuf:   resb briefWidth*briefHeight
