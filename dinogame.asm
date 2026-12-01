@@ -71,7 +71,7 @@ start:
     call resetstate                  ; score 0, no obstacles, slow start
     call buildgame                   ; main screen: road, clouds, dino, score
     call readpal
-    call fadein
+    call titlescreen                 ; NEW: logo, best score, jingle, fades in and out
     call openingscene
     call wakeguardian
     call introscreen
@@ -348,6 +348,302 @@ unhook:
     mov ax, 0xA000
     mov es, ax
 uhdone:
+    ret
+
+; ---------- TITLE SCREEN ----------
+titlescreen:
+    call titledraw
+    call fadein
+    mov si, jingletitle
+    call playjingle
+    call flushkeys
+tsloop:
+    call prompton
+    mov cx, 18
+    call waitkeyframes
+    jc tsgo
+    call promptoff
+    mov cx, 10
+    call waitkeyframes
+    jnc tsloop
+tsgo:
+    call flushkeys
+    call fadeout
+    call buildgame                   ; fresh game screen while the screen is black
+    call fadein
+    ret
+
+titledraw:
+    RECT 40, 16, 240, 104, 16        ; gold border
+    RECT 42, 18, 236, 100, 17        ; plum inside
+    mov word [gscale], 4
+    mov word [gcols], 3
+    mov word [grows], 5
+    mov word [gcol], 19              ; orange shadow
+    mov ax, 100
+    mov bx, 28
+    call drawtitleword
+    mov word [gcol], 16              ; gold letters
+    mov ax, 98
+    mov bx, 26
+    call drawtitleword
+    RECT 56, 70, 208, 1, 16
+    mov byte [txtcol], 15
+    mov dx, 0x070C
+    call setcursor
+    mov si, subtxt
+    call printstr
+    mov byte [txtcol], 16
+    mov dx, 0x090C
+    call setcursor
+    mov si, besttxt
+    call printstr
+    push word [hiscore]
+    call todigits
+    mov cx, 5
+    mov si, numbuf
+tdd:
+    lodsb
+    add al, '0'
+    mov ah, 0x0E
+    mov bh, 0
+    mov bl, [txtcol]
+    push cx
+    int 0x10
+    pop cx
+    loop tdd
+    mov byte [txtcol], 9
+    mov dx, 0x0D0C
+    call setcursor
+    mov si, creditstxt
+    call printstr
+    mov byte [txtcol], 15
+    ret
+
+; AX=x BX=y, gscale/gcol already set, draws the DINORUSH logo
+drawtitleword:
+    mov di, titleglyphs
+; DI = list of font indexes, 0xFE = space, 0xFF = end (DI is kept)
+drawword:
+    push ax
+    push dx
+    push si
+    push di
+dtw:
+    mov dl, [di]
+    cmp dl, 0xFF
+    je dtwdone
+    cmp dl, 0xFE
+    je dtwspace
+    xor dh, dh
+    mov si, dx
+    shl si, 4
+    sub si, dx                       ; glyph*15
+    add si, font
+    call drawglyph
+dtwspace:
+    add ax, 16
+    inc di
+    jmp dtw
+dtwdone:
+    pop di
+    pop si
+    pop dx
+    pop ax
+    ret
+
+prompton:
+    mov byte [txtcol], 15
+    mov dx, 0x0B0D
+    call setcursor
+    mov si, presstxt
+    jmp printstr
+
+promptoff:
+    RECT 52, 88, 216, 8, 17
+    ret
+
+; waits CX frames, CF = 1 if a key was pressed meanwhile
+waitkeyframes:
+wkl:
+    mov ah, 1
+    int 0x16
+    jnz wkkey
+    call waitframe
+    loop wkl
+    clc
+    ret
+wkkey:
+    stc
+    ret
+
+; fade to black (the opposite of fadein)
+fadeout:
+    push bx
+    push cx
+    mov bl, 16
+fol:
+    call fadeto
+    mov cx, 1
+    call delayf
+    dec bl
+    jns fol
+    pop cx
+    pop bx
+    ret
+
+; ---------- JINGLES ----------
+; SI = table of NOTE divisor, frames; ends with NOTE 0,0 (divisor 0 = rest)
+playjingle:
+    push ax
+    push bx
+    push cx
+pjnext:
+    lodsw
+    mov bl, [si]
+    inc si
+    test bl, bl
+    jz pjend
+    test ax, ax
+    jz pjrest
+    call tone
+    jmp pjwait
+pjrest:
+    call speakeroff
+pjwait:
+    mov cl, bl
+    xor ch, ch
+    call delayf
+    jmp pjnext
+pjend:
+    call speakeroff
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+; score counts up in big gold digits, a tick for every step
+countscore:
+    push ax
+    push bx
+    push cx
+    push dx
+    mov ax, [score]
+    shr ax, 5
+    inc ax
+    mov bx, ax                       ; step size
+    xor dx, dx                       ; number shown now
+cnloop:
+    push dx
+    call bigscore
+    cmp dx, [score]
+    jae cndone
+    add dx, bx
+    cmp dx, [score]
+    jbe cnok
+    mov dx, [score]
+cnok:
+    mov ax, 3500
+    call tone
+    call waitframe
+    call speakeroff
+    jmp cnloop
+cndone:
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+; push number / call bigscore: 5 big gold digits in the end box
+bigscore:
+    push bp
+    mov bp, sp
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+    push word [bp+4]
+    call todigits
+    RECT 118, 72, 84, 24, 17         ; erase the old digits
+    mov word [gscale], 4
+    mov word [gcols], 3
+    mov word [grows], 5
+    mov word [gcol], 16
+    mov ax, 122
+    mov bx, 74
+    xor di, di
+bsl:
+    mov dl, [numbuf+di]
+    xor dh, dh
+    mov si, dx
+    shl si, 4
+    sub si, dx
+    add si, font
+    call drawglyph
+    add ax, 16
+    inc di
+    cmp di, 5
+    jb bsl
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    pop bp
+    ret 2
+
+; the end box (same look as the title): heading, line, label
+enddraw:
+    RECT 40, 24, 240, 104, 16        ; gold border
+    RECT 42, 26, 236, 100, 17        ; plum inside
+    mov word [gscale], 4
+    mov word [gcols], 3
+    mov word [grows], 5
+    mov di, overglyphs
+    cmp byte [quitreq], 0
+    je edword
+    mov di, quitglyphs
+edword:
+    mov word [gcol], 19              ; orange shadow
+    mov ax, 92
+    mov bx, 36
+    call drawword
+    mov word [gcol], 16              ; gold letters
+    mov ax, 90
+    mov bx, 34
+    call drawword
+    RECT 56, 60, 208, 1, 16
+    mov byte [txtcol], 15
+    mov dx, 0x080D
+    call setcursor
+    mov si, clearedtxt
+    call printstr
+    ret
+
+; the line under the score: new record, caught, or quit
+showresult:
+    cmp byte [newrec], 0
+    je srnorec
+    mov byte [txtcol], 16
+    mov dx, 0x0C0D
+    mov si, newtxt
+    jmp srprint
+srnorec:
+    mov byte [txtcol], 15
+    mov dx, 0x0C09
+    mov si, caughttxt
+    cmp byte [crashed], 0
+    jne srprint
+    mov dx, 0x0C0A
+    mov si, quitsub
+srprint:
+    call setcursor
+    call printstr
+    mov byte [txtcol], 15
     ret
 
 ; GAME SETUP
@@ -1411,40 +1707,50 @@ escyes:
     mov byte [quitreq], 1            ; playgame stops, the end screen shows the score
     ret
 
+; the end screen: same look as the title screen, score counts up with ticks,
+; a jingle that fits the result, then about 1 second where keys do nothing
 endscreen:
     call checkhi
-    call drawcard
-    mov si, overtxt
-    cmp byte [quitreq], 0
-    je esheading
-    mov si, quittxt
-esheading:
-    mov dx, 0x040D
-    mov bl, 0x3F
-    call cardline
-    cmp byte [crashed], 0
-    je esscore
-    CARD caughttxt, 7, 13, 0x1F
-esscore:
-    CARD yourtxt, 10, 13, 0x1B
-    push word [score]
-    call todigits
-    mov di, 10*160+29*2
-    mov si, numbuf
-    mov cx, 5
-esdigit:
-    lodsb
-    add al, '0'
-    mov ah, 0x1F
-    stosw
-    loop esdigit
+    call fadeout
+    mov byte [facing], 0
+    mov byte [ducking], 0
+    mov byte [legframe], 0
+    mov word [dinoy], 132
+    call buildgame                   ; fresh scene while the screen is black
+    call enddraw
+    call fadein
+    call countscore
+    call showresult
     cmp byte [newrec], 0
     je esnonew
-    CARD newtxt, 12, 13, 0x1E
+    mov si, jinglewin
+    jmp esplay
 esnonew:
-    PANEL 0x2F, 19, 13, 53, 1
-    CARD exittxt, 19, 29, 0x2F
-    call waitfreshkey
+    mov si, jinglequit
+    cmp byte [crashed], 0
+    je esplay
+    mov si, jinglelose
+esplay:
+    call playjingle
+    mov cx, 35                       ; about 1 second where keys do nothing
+    call delayf
+    call flushkeys
+esblink:
+    mov byte [txtcol], 15
+    mov dx, 0x0E09
+    call setcursor
+    mov si, exittxt
+    call printstr
+    mov cx, 18
+    call waitkeyframes
+    jc esout
+    RECT 52, 112, 216, 8, 17
+    mov cx, 10
+    call waitkeyframes
+    jnc esblink
+esout:
+    call flushkeys
+    call fadeout
     ret
 
 ; one step of the jump, the height comes from jumptab
@@ -2724,6 +3030,60 @@ font:   db '###'
         db '.#.'
         db '###'   ; 11 = I
 
+        db '##.'
+        db '#.#'
+        db '#.#'
+        db '#.#'
+        db '##.'   ; 12 = D
+
+        db '###'
+        db '#.#'
+        db '#.#'
+        db '#.#'
+        db '#.#'   ; 13 = N
+
+        db '##.'
+        db '#.#'
+        db '##.'
+        db '#.#'
+        db '#.#'   ; 14 = R
+
+        db '#.#'
+        db '#.#'
+        db '#.#'
+        db '#.#'
+        db '###'   ; 15 = U
+
+        db '###'
+        db '#..'
+        db '#.#'
+        db '#.#'
+        db '###'   ; 16 = G
+
+        db '###'
+        db '#.#'
+        db '###'
+        db '#.#'
+        db '#.#'   ; 17 = A
+
+        db '#.#'
+        db '###'
+        db '###'
+        db '#.#'
+        db '#.#'   ; 18 = M
+
+        db '###'
+        db '#..'
+        db '##.'
+        db '#..'
+        db '###'   ; 19 = E
+
+        db '#.#'
+        db '#.#'
+        db '#.#'
+        db '#.#'
+        db '.#.'   ; 20 = V
+
 ;score text: each number is a font index: 0-9 = digits, 10 = H, 11 = I, 12 = space, 0FFh = end
 numbuf:   db 0, 0, 0, 0, 0                       ; 5 digits made by todigits
 hifile:   db 'DINOHI.DAT', 0                     ; the high score is kept in this file
@@ -2762,6 +3122,16 @@ hooraytxt:   db 'HOORAY!', 0
 keepuptxt:   db 'KEEP IT UP!', 0
 nicejumptxt: db 'NICE JUMP!', 0
 goodruntxt:  db 'GREAT RUN!', 0
+
+; title screen texts
+besttxt:    db 'BEST RUN: ', 0
+presstxt:   db 'PRESS ANY KEY', 0
+creditstxt: db 'ZUNAIRA + BEHZAD', 0
+titleglyphs: db 12, 11, 13, 0, 14, 15, 5, 10, 0xFF   ; D I N O R U S H
+overglyphs:  db 16, 17, 18, 19, 0xFE, 0, 20, 19, 14, 0xFF   ; G A M E _ O V E R
+quitglyphs:  db 14, 15, 13, 0xFE, 19, 13, 12, 19, 12, 0xFF  ; R U N _ E N D E D
+clearedtxt:  db 'CACTI CLEARED', 0
+quitsub:     db 'YOU CALLED IT A DAY.', 0
 
 hopheights: db 12, 24, 34, 42, 44
 hopturn:    db 38, 28, 16, 8, 0
@@ -2821,6 +3191,38 @@ melody:
     NOTE 8126, 4
     NOTE 0, 12
 melodyend:
+
+; jingles for the title and end screens (divisor, frames), NOTE 0,0 ends a tune
+jingletitle:                         ; rising, "here we go"
+    NOTE 4554, 3
+    NOTE 3616, 3
+    NOTE 3044, 3
+    NOTE 2281, 6
+    NOTE 0, 2
+    NOTE 2281, 3
+    NOTE 1810, 8
+    NOTE 0, 0
+jinglewin:                           ; new high score fanfare
+    NOTE 2281, 3
+    NOTE 1810, 3
+    NOTE 1522, 3
+    NOTE 1140, 8
+    NOTE 0, 2
+    NOTE 1140, 3
+    NOTE 1522, 3
+    NOTE 1140, 10
+    NOTE 0, 0
+jinglelose:                          ; caught: sad falling notes
+    NOTE 3044, 4
+    NOTE 3616, 4
+    NOTE 4554, 4
+    NOTE 6088, 12
+    NOTE 0, 0
+jinglequit:                          ; quit: two soft notes
+    NOTE 2711, 4
+    NOTE 0, 2
+    NOTE 3616, 8
+    NOTE 0, 0
 
 ;game settings: change these to tune the game
 roadspeed:  dw 4                     ; road and cacti move this many pixels per frame (keep it even)
